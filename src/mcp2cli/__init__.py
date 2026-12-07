@@ -1775,7 +1775,7 @@ class _AuthorizationPending(Exception):
     """Raised from the callback handler to abort the SDK flow after the URL is out."""
 
 
-def _emit_json(obj: dict) -> None:
+def _emit_oauth_json(obj: dict) -> None:
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
@@ -2163,7 +2163,7 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
 
         if wanted[0] == "status":
             out = _oauth_status(server_url)
-            _emit_json(out)
+            _emit_oauth_json(out)
             sys.exit(0 if out["authorized"] else _OAUTH_EXIT_CODES["not_authorized"])
 
         if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
@@ -2217,13 +2217,13 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
             out = anyio.run(
                 _oauth_finish, provider, server_url, code, state, iss, transport
             )
-        _emit_json(out)
+        _emit_oauth_json(out)
         sys.exit(0)
     except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 - mapped to a JSON error + exit code
         payload, code = _error_payload(exc)
-        _emit_json(payload)
+        _emit_oauth_json(payload)
         sys.exit(code)
 
 
