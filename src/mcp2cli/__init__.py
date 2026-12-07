@@ -3363,7 +3363,10 @@ def _load_baked(name: str) -> dict | None:
 def _save_baked_all(data: dict) -> None:
     """Save all baked configs to disk."""
     BAKED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    BAKED_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    # Baked configs can carry OAuth client secrets: owner-only (0600), and
+    # atomic so a concurrent reader never sees a half-written file. Rewriting
+    # also tightens a file an older version left at the default umask.
+    _write_private_file(BAKED_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def _baked_to_argv(config: dict) -> list[str]:
@@ -3425,7 +3428,7 @@ def _handle_bake(argv: list[str]) -> None:
         print("  show      Show config for a baked tool (secrets masked)")
         print("  remove    Delete a baked tool")
         print("  update    Update settings on an existing baked tool")
-        print("  install   Create a ~/.local/bin wrapper script")
+        print("  install   Create a wrapper script (--dir / $MCP2CLI_BIN_DIR, default ~/.local/bin)")
         print("\nRun 'mcp2cli bake <command> --help' for command-specific help.")
         sys.exit(0 if argv else 1)
     sub = argv[0]
@@ -3704,13 +3707,24 @@ def _bake_update(argv: list[str]) -> None:
 def _bake_install(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="mcp2cli bake install")
     p.add_argument("name")
-    p.add_argument("--dir", default=None, help="Directory to install wrapper into (default: ~/.local/bin)")
+    p.add_argument(
+        "--dir",
+        default=None,
+        help="Directory to install wrapper into (default: $MCP2CLI_BIN_DIR, "
+             "else ~/.local/bin)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing file at the destination that mcp2cli did not install",
+    )
     args = p.parse_args(argv)
     cfg = _load_baked(args.name)
     if cfg is None:
         print(f"Error: no baked tool named '{args.name}'", file=sys.stderr)
         sys.exit(1)
-    bin_dir = Path(args.dir).expanduser() if args.dir else Path.home() / ".local" / "bin"
+    dir_arg = args.dir or os.environ.get("MCP2CLI_BIN_DIR")
+    bin_dir = Path(dir_arg).expanduser() if dir_arg else Path.home() / ".local" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     # Anchor the destination absolutely: a relative --dir like ./scripts means
     # nothing to a later `bake remove` run from a different directory. Only the
@@ -3719,6 +3733,19 @@ def _bake_install(argv: list[str]) -> None:
     # following it into whatever unrelated file it points at.
     bin_dir = bin_dir.resolve()
     wrapper = bin_dir / args.name
+    # Never clobber (or write through a symlink onto) a file we did not make:
+    # `bake remove` already refuses to delete such files, install should be
+    # symmetric about creating over them.
+    if (wrapper.exists() or wrapper.is_symlink()) and not _wrapper_is_ours(wrapper):
+        if not args.force:
+            print(
+                f"Error: {wrapper} already exists and was not installed by "
+                f"mcp2cli bake install; refusing to overwrite it "
+                f"(use --force to replace).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        wrapper.unlink()
     # Resolve mcp2cli path
     mcp2cli_bin = shutil.which("mcp2cli") or "mcp2cli"
     wrapper.write_text(
@@ -3734,7 +3761,7 @@ def _bake_install(argv: list[str]) -> None:
         _save_baked_all(all_configs)
     print(f"Installed wrapper: {wrapper}")
     default_dir = Path.home() / ".local" / "bin"
-    if args.dir is None and str(default_dir) not in os.environ.get("PATH", ""):
+    if dir_arg is None and str(default_dir) not in os.environ.get("PATH", ""):
         print(f"  Note: {default_dir} may not be in your PATH")
 
 
