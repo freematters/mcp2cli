@@ -4258,6 +4258,41 @@ def _exc_leaves(exc: BaseException) -> list[BaseException]:
     return [leaf for child in nested for leaf in _exc_leaves(child)]
 
 
+def _is_http_405(exc: BaseException) -> bool:
+    """True when any leaf of *exc* is an HTTP 405 (Method Not Allowed)."""
+    for leaf in _exc_leaves(exc):
+        response = getattr(leaf, "response", None)
+        if getattr(response, "status_code", None) == 405:
+            return True
+        if isinstance(leaf, Exception) and leaf is not exc and _is_http_405(leaf):
+            return True
+        for chained in (leaf.__cause__, leaf.__context__):
+            if chained is not None and chained is not leaf and _is_http_405(chained):
+                return True
+    return False
+
+
+async def _run_auto_transport(via_streamable, via_sse):
+    """``--transport auto``: streamable-http (POST) first, legacy SSE (GET) second.
+
+    Endpoints such as Figma's answer a GET on the MCP URL with 405 Method Not
+    Allowed -- they only speak POST. If the streamable attempt failed for a
+    real reason (401, a server error...) and the SSE fallback then trips over
+    that 405, the 405 is noise: surfacing it would bury the actual failure and
+    the hint that goes with it (e.g. "pass --oauth"). So when the fallback is
+    refused with 405, report the streamable error instead.
+    """
+    try:
+        return await via_streamable()
+    except Exception as streamable_exc:
+        try:
+            return await via_sse()
+        except Exception as sse_exc:
+            if _is_http_405(sse_exc) and not _is_http_405(streamable_exc):
+                raise streamable_exc from sse_exc
+            raise
+
+
 def _exc_message(exc: BaseException) -> str:
     """Flatten an exception group into one terminal-safe line."""
     parts = []
@@ -4496,10 +4531,7 @@ def run_mcp_http(
         elif transport == "streamable":
             return await _with_streamable()
         else:  # auto
-            try:
-                return await _with_streamable()
-            except Exception:
-                return await _with_sse()
+            return await _run_auto_transport(_with_streamable, _with_sse)
 
     rc = _run_mcp_clean(_run, url)
     if rc:
@@ -5507,10 +5539,7 @@ def _run_session_daemon(config_json: str):
             elif transport == "streamable":
                 await _via_streamable()
             else:
-                try:
-                    await _via_streamable()
-                except Exception:
-                    await _via_sse()
+                await _run_auto_transport(_via_streamable, _via_sse)
 
     anyio.run(_quiet_windows_resets(_daemon))
 
@@ -5829,10 +5858,7 @@ def _fetch_mcp_tools(
             elif transport == "streamable":
                 await _via_streamable()
             else:  # auto
-                try:
-                    await _via_streamable()
-                except Exception:
-                    await _via_sse()
+                await _run_auto_transport(_via_streamable, _via_sse)
 
     _run_mcp_clean(_run, source)
     return tools_result
