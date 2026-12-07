@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -1049,6 +1049,16 @@ def _resolve_sort_mode(explicit_sort: str | None, source_hash: str) -> str:
 OAUTH_DIR = CACHE_DIR / "oauth"
 
 
+def _oauth_state_root() -> Path:
+    """Where in-flight split-OAuth state (``pending.json``) is kept.
+
+    Defaults to the OAuth cache; ``MCP2CLI_OAUTH_STATE_DIR`` overrides it so a
+    caller can keep the PKCE verifier somewhere it owns.
+    """
+    override = os.environ.get("MCP2CLI_OAUTH_STATE_DIR")
+    return Path(override) if override else OAUTH_DIR
+
+
 class FileTokenStorage:
     """File-based token storage for OAuth tokens and client info.
 
@@ -1076,6 +1086,30 @@ class FileTokenStorage:
         self._tokens_path = self._dir / "tokens.json"
         self._tokens_meta_path = self._dir / "tokens_meta.json"
         self._client_path = self._dir / "client.json"
+        # Split-OAuth state (``--oauth-start`` -> ``--oauth-finish``). Lives
+        # beside the tokens unless MCP2CLI_OAUTH_STATE_DIR relocates it.
+        state_root = _oauth_state_root()
+        if state_root == OAUTH_DIR:
+            self._pending_path = self._dir / "pending.json"
+        else:
+            _make_private_dir(state_root)
+            _make_private_dir(state_root / key)
+            self._pending_path = state_root / key / "pending.json"
+
+    def write_pending(self, record: dict) -> None:
+        """Persist an in-flight authorization (PKCE verifier + state), 0600."""
+        _write_private_file(self._pending_path, json.dumps(record))
+
+    def read_pending(self) -> dict | None:
+        try:
+            data = json.loads(self._pending_path.read_text())
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def clear_pending(self) -> None:
+        with suppress(FileNotFoundError):
+            self._pending_path.unlink()
 
     async def get_tokens(self):
         from mcp.shared.auth import OAuthToken
@@ -1331,6 +1365,7 @@ def build_oauth_provider(
     redirect_uri: str | None = None,
     flow: str = "auto",
     manual_callback: bool = False,
+    json_events: bool = False,
 ) -> "httpx.Auth":
     """Build an OAuth provider for HTTP connections.
 
@@ -1607,6 +1642,15 @@ def build_oauth_provider(
         # registered and sent, so the remote browser's final URL carries
         # code+state even though no listener exists on that port. (Issue #71.)
         async def redirect_handler(auth_url: str) -> None:
+            if json_events:
+                print(
+                    json.dumps(
+                        {"event": "authorization_url", "flow": "manual_callback", "url": auth_url}
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
             print(
                 "Open this URL in a browser on any machine and authorize:",
                 file=sys.stderr,
@@ -1640,6 +1684,16 @@ def build_oauth_provider(
             server = HTTPServer((callback_host, port), _CallbackHandler)
 
         async def redirect_handler(auth_url: str) -> None:
+            if json_events:
+                print(
+                    json.dumps(
+                        {"event": "authorization_url", "flow": "browser", "url": auth_url}
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                webbrowser.open(auth_url)
+                return
             print("Opening browser for authorization...", file=sys.stderr)
             print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
             webbrowser.open(auth_url)
@@ -1670,6 +1724,507 @@ def build_oauth_provider(
         redirect_handler=redirect_handler,
         callback_handler=callback_handler,
     )
+
+
+# ---------------------------------------------------------------------------
+# Split (non-interactive) OAuth: --oauth-start / --oauth-finish / --auth-status
+# ---------------------------------------------------------------------------
+#
+# The blocking flows above keep the PKCE ``code_verifier`` and ``state`` in
+# process memory, so the authorization cannot outlive the process that began
+# it. The commands below persist that state (``pending.json``, 0600) so the
+# flow can be driven by two independent invocations -- e.g. a service that
+# shows the URL to a user and later receives the redirect back.
+#
+# All of them speak JSON on stdout: one object, ``{"ok": true, ...}`` on
+# success and ``{"ok": false, "error": {...}}`` on failure, with a stable
+# ``error.code`` and exit code (see README "Split OAuth").
+
+OAUTH_PENDING_TTL = 1800  # seconds a started authorization stays finishable
+
+_OAUTH_EXIT_CODES = {
+    "usage": 2,
+    "not_authorized": 10,
+    "no_pending_authorization": 11,
+    "state_mismatch": 12,
+    "pending_expired": 13,
+    "token_exchange_failed": 14,
+    "authorization_denied": 15,
+    "invalid_redirect": 16,
+    "unsupported_flow": 17,
+    "no_auth_challenge": 18,
+    "authorization_failed": 19,
+}
+
+
+class _OAuthCommandError(Exception):
+    """A split-OAuth failure: ``message`` is for the user, ``detail`` for debugging."""
+
+    def __init__(self, code: str, message: str, detail: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail
+
+    @property
+    def exit_code(self) -> int:
+        return _OAUTH_EXIT_CODES.get(self.code, 1)
+
+
+class _AuthorizationPending(Exception):
+    """Raised from the callback handler to abort the SDK flow after the URL is out."""
+
+
+def _emit_json(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _error_payload(exc: BaseException) -> tuple[dict, int]:
+    if isinstance(exc, _OAuthCommandError):
+        err: dict = {"code": exc.code, "message": exc.message}
+        if exc.detail:
+            err["detail"] = exc.detail
+        code = exc.exit_code
+    else:
+        err = {
+            "code": "internal_error",
+            "message": "Unexpected error while handling the OAuth command.",
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+        code = 1
+    if os.environ.get("MCP2CLI_DEBUG"):
+        import traceback
+
+        err["traceback"] = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+    return {"ok": False, "error": err}, code
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _oauth_status(server_url: str, now: float | None = None) -> dict:
+    """Machine-readable credential state for ``server_url``. Never includes secrets."""
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    now = time.time() if now is None else now
+    storage = FileTokenStorage(server_url)
+
+    tokens = None
+    if storage._tokens_path.exists():
+        try:
+            tokens = OAuthToken(**json.loads(storage._tokens_path.read_text()))
+        except Exception:
+            tokens = None
+    client = None
+    if storage._client_path.exists():
+        try:
+            client = OAuthClientInformationFull(
+                **json.loads(storage._client_path.read_text())
+            )
+        except Exception:
+            client = None
+
+    expires_at = storage.get_expires_at() if tokens else None
+    has_tokens = tokens is not None and bool(tokens.access_token)
+    expired = bool(has_tokens and expires_at is not None and now > expires_at)
+    has_refresh = bool(tokens and tokens.refresh_token)
+    valid = has_tokens and not expired
+    refreshable = has_tokens and expired and has_refresh and client is not None
+    pending = storage.read_pending()
+    pending_live = bool(pending and pending.get("expires_at", 0) > now)
+
+    if valid:
+        state = "valid"
+    elif refreshable:
+        state = "expired_refreshable"
+    elif has_tokens:
+        state = "expired"
+    elif pending_live:
+        state = "pending"
+    else:
+        state = "none"
+    return {
+        "ok": True,
+        "server_url": server_url,
+        "status": state,
+        "authorized": valid or refreshable,
+        "has_tokens": has_tokens,
+        "valid": valid,
+        "expired": expired,
+        "expires_at": expires_at,
+        "expires_at_iso": _iso(expires_at),
+        "expires_in": None if expires_at is None else max(0, int(expires_at - now)),
+        "has_refresh_token": has_refresh,
+        "scope": tokens.scope if tokens else None,
+        "has_client_registration": client is not None,
+        "client_id": client.client_id if client else None,
+        "pending_authorization": pending_live,
+        "pending_expires_at": pending.get("expires_at") if pending_live else None,
+    }
+
+
+@contextmanager
+def _capture_pkce(sink: dict):
+    """Record the PKCE verifier the SDK generates for the next authorization.
+
+    The SDK keeps ``code_verifier`` in a local variable of
+    ``_perform_authorization_code_grant`` and offers no hook to read it; it is
+    the one piece of state a split flow cannot do without. Wrap
+    ``PKCEParameters`` in the SDK's oauth2 module for the duration of the call.
+    """
+    from mcp.client.auth import oauth2 as _sdk
+
+    original = _sdk.PKCEParameters
+
+    class _Capturing(original):  # type: ignore[misc, valid-type]
+        @classmethod
+        def generate(cls):
+            params = original.generate()
+            sink["code_verifier"] = params.code_verifier
+            return params
+
+    _sdk.PKCEParameters = _Capturing
+    try:
+        yield
+    finally:
+        _sdk.PKCEParameters = original
+
+
+@contextmanager
+def _quiet_sdk_auth_logging():
+    """The SDK logs a traceback for the exception we use to abort the flow."""
+    import logging
+
+    log = logging.getLogger("mcp.client.auth")
+    previous = log.level
+    log.setLevel(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        log.setLevel(previous)
+
+
+def _oauth_user_error(exc: BaseException) -> _OAuthCommandError:
+    if isinstance(exc, _OAuthCommandError):
+        return exc
+    return _OAuthCommandError(
+        "authorization_failed",
+        "Could not start authorization; the server's OAuth endpoints did not respond as expected.",
+        f"{type(exc).__name__}: {exc}",
+    )
+
+
+async def _oauth_start(provider, server_url: str, transport=None) -> dict:
+    """Begin an authorization: obtain the URL, persist verifier/state, return."""
+    storage = provider.context.storage
+    ctx = provider.context
+    pkce: dict = {}
+    started: dict = {}
+
+    async def redirect_handler(auth_url: str) -> None:
+        state = parse_qs(urlparse(auth_url).query).get("state", [None])[0]
+        verifier = pkce.get("code_verifier")
+        if not state or not verifier:
+            raise _OAuthCommandError(
+                "authorization_failed",
+                "Could not capture the authorization state from the MCP SDK.",
+                "state or code_verifier missing from the SDK authorization step",
+            )
+        now = time.time()
+        record = {
+            "version": 1,
+            "server_url": server_url,
+            "state": state,
+            "code_verifier": verifier,
+            "authorization_url": auth_url,
+            "redirect_uri": str(ctx.client_metadata.redirect_uris[0]),
+            "client_id": ctx.client_info.client_id if ctx.client_info else None,
+            "scope": ctx.client_metadata.scope,
+            "created_at": now,
+            "expires_at": now + OAUTH_PENDING_TTL,
+            "protocol_version": ctx.protocol_version,
+            "auth_server_url": ctx.auth_server_url,
+            "oauth_metadata": (
+                json.loads(ctx.oauth_metadata.model_dump_json())
+                if ctx.oauth_metadata
+                else None
+            ),
+            "protected_resource_metadata": (
+                json.loads(ctx.protected_resource_metadata.model_dump_json())
+                if ctx.protected_resource_metadata
+                else None
+            ),
+        }
+        storage.write_pending(record)
+        started.update(record)
+
+    async def callback_handler():
+        raise _AuthorizationPending()
+
+    ctx.redirect_handler = redirect_handler
+    ctx.callback_handler = callback_handler
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp2cli", "version": __version__},
+        },
+    }
+    headers = {"Accept": "application/json, text/event-stream"}
+    try:
+        with _capture_pkce(pkce), _quiet_sdk_auth_logging():
+            async with httpx.AsyncClient(
+                auth=provider, timeout=30, transport=transport
+            ) as client:
+                resp = await client.post(server_url, json=body, headers=headers)
+    except _AuthorizationPending:
+        return {
+            "ok": True,
+            "status": "authorization_required",
+            "server_url": server_url,
+            "authorization_url": started["authorization_url"],
+            "state": started["state"],
+            "redirect_uri": started["redirect_uri"],
+            "expires_at": started["expires_at"],
+            "expires_at_iso": _iso(started["expires_at"]),
+        }
+    except Exception as exc:
+        raise _oauth_user_error(exc) from exc
+
+    if resp.status_code < 400:
+        out = _oauth_status(server_url)
+        out["status"] = "already_authorized" if out["authorized"] else out["status"]
+        return out
+    raise _OAuthCommandError(
+        "no_auth_challenge",
+        f"The server answered HTTP {resp.status_code} without starting an OAuth flow.",
+        f"POST {server_url} -> {resp.status_code}",
+    )
+
+
+def _parse_finish_input(
+    redirect: str | None, code: str | None, state: str | None
+) -> tuple[str, str, str | None]:
+    """Normalize ``--oauth-finish`` / ``--oauth-code`` input to ``(code, state, iss)``."""
+    if code is not None:
+        if not state:
+            raise _OAuthCommandError(
+                "usage", "--oauth-code requires --oauth-state."
+            )
+        return code, state, None
+    text = (redirect or "").strip().strip("'\"")
+    params = parse_qs(urlparse(text).query or text)
+    if "error" in params:
+        desc = params.get("error_description", [""])[0]
+        raise _OAuthCommandError(
+            "authorization_denied",
+            "The authorization server reported an error"
+            + (f": {desc}" if desc else "."),
+            f"error={params['error'][0]}",
+        )
+    try:
+        return _parse_oauth_callback_input(text)
+    except ValueError as exc:
+        raise _OAuthCommandError("invalid_redirect", str(exc)) from exc
+
+
+async def _oauth_finish(
+    provider, server_url: str, code: str, state: str, iss: str | None, transport=None
+) -> dict:
+    """Complete a started authorization: validate state, exchange the code, store tokens."""
+    from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
+
+    ctx = provider.context
+    storage = ctx.storage
+    pending = storage.read_pending()
+    if not pending or not pending.get("code_verifier"):
+        raise _OAuthCommandError(
+            "no_pending_authorization",
+            "No authorization is in progress for this server. Run --oauth-start first.",
+        )
+    if pending.get("expires_at", 0) < time.time():
+        storage.clear_pending()
+        raise _OAuthCommandError(
+            "pending_expired",
+            "The pending authorization expired. Run --oauth-start again.",
+        )
+    if not secrets.compare_digest(state.encode(), str(pending["state"]).encode()):
+        raise _OAuthCommandError(
+            "state_mismatch",
+            "The redirect does not belong to the pending authorization "
+            "(state mismatch). Run --oauth-start again if it is stale.",
+        )
+
+    await provider._initialize()
+    if pending.get("oauth_metadata"):
+        ctx.oauth_metadata = OAuthMetadata.model_validate(pending["oauth_metadata"])
+    if pending.get("protected_resource_metadata"):
+        ctx.protected_resource_metadata = ProtectedResourceMetadata.model_validate(
+            pending["protected_resource_metadata"]
+        )
+    ctx.auth_server_url = pending.get("auth_server_url")
+    ctx.protocol_version = pending.get("protocol_version")
+    if ctx.client_info is None:
+        raise _OAuthCommandError(
+            "no_pending_authorization",
+            "The registered OAuth client for this authorization is gone. "
+            "Run --oauth-start again.",
+            "client.json missing",
+        )
+
+    # RFC 9207: the SDK's own check is bypassed on this path, so repeat it.
+    meta = ctx.oauth_metadata
+    if meta is not None:
+        advertised = getattr(meta, "authorization_response_iss_parameter_supported", None)
+        issuer = str(meta.issuer) if getattr(meta, "issuer", None) else None
+        if (iss and issuer and iss.rstrip("/") != issuer.rstrip("/")) or (
+            advertised and not iss
+        ):
+            raise _OAuthCommandError(
+                "state_mismatch",
+                "The redirect's issuer does not match the authorization server.",
+                f"iss={iss!r} issuer={issuer!r}",
+            )
+
+    try:
+        request = await provider._exchange_token_authorization_code(
+            code, pending["code_verifier"]
+        )
+        async with httpx.AsyncClient(timeout=30, transport=transport) as client:
+            response = await client.send(request)
+        await provider._handle_token_response(response)
+    except Exception as exc:
+        raise _OAuthCommandError(
+            "token_exchange_failed",
+            "The authorization server rejected the code exchange. "
+            "Run --oauth-start again for a fresh code.",
+            f"{type(exc).__name__}: {exc}",
+        ) from exc
+
+    storage.clear_pending()
+    out = _oauth_status(server_url)
+    out["status"] = "authorized"
+    return out
+
+
+def _resolve_oauth_server_url(pre_args) -> str | None:
+    server_url = pre_args.mcp or pre_args.graphql
+    if not server_url and pre_args.spec:
+        if pre_args.spec.startswith("http"):
+            server_url = pre_args.spec
+        else:
+            server_url = pre_args.base_url
+    return server_url
+
+
+def _handle_oauth_commands(pre_args, transport=None) -> bool:
+    """Run ``--auth-status`` / ``--oauth-start`` / ``--oauth-finish`` if requested.
+
+    Prints one JSON object on stdout and exits with a stable code; returns
+    False (doing nothing) when none of them was asked for.
+    """
+    finish = pre_args.oauth_finish is not None or pre_args.oauth_code is not None
+    wanted = [
+        name
+        for name, on in (
+            ("status", pre_args.auth_status),
+            ("start", pre_args.oauth_start),
+            ("finish", finish),
+        )
+        if on
+    ]
+    if not wanted:
+        return False
+
+    try:
+        if len(wanted) > 1:
+            raise _OAuthCommandError(
+                "usage",
+                "--auth-status, --oauth-start and --oauth-finish are mutually exclusive.",
+            )
+        if pre_args.mcp_stdio:
+            raise _OAuthCommandError("usage", "OAuth is not supported with --mcp-stdio.")
+        server_url = _resolve_oauth_server_url(pre_args)
+        if not server_url:
+            raise _OAuthCommandError(
+                "usage",
+                "An HTTP server URL is required (--mcp, --graphql, an http --spec, "
+                "or --base-url).",
+            )
+
+        if wanted[0] == "status":
+            out = _oauth_status(server_url)
+            _emit_json(out)
+            sys.exit(0 if out["authorized"] else _OAUTH_EXIT_CODES["not_authorized"])
+
+        if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
+            raise _OAuthCommandError(
+                "usage", "--oauth-client-id is required with --oauth-client-secret."
+            )
+        client_id = (
+            resolve_secret(pre_args.oauth_client_id) if pre_args.oauth_client_id else None
+        )
+        client_secret = (
+            resolve_secret(pre_args.oauth_client_secret)
+            if pre_args.oauth_client_secret
+            else None
+        )
+        flow = pre_args.oauth_flow
+        if flow == "client_credentials" or (flow == "auto" and client_id and client_secret):
+            raise _OAuthCommandError(
+                "unsupported_flow",
+                "client_credentials has no interactive step. For a confidential client "
+                "with the authorization-code grant, pass --oauth-flow authorization_code.",
+            )
+
+        pending_redirect = None
+        parsed_finish = None
+        if wanted[0] == "finish":
+            text = pre_args.oauth_finish
+            if text == "-":
+                text = sys.stdin.read()
+            parsed_finish = _parse_finish_input(
+                text, pre_args.oauth_code, pre_args.oauth_state
+            )
+            peek = FileTokenStorage(server_url).read_pending()
+            if peek:
+                # Exchange with the redirect_uri the code was issued for.
+                pending_redirect = peek.get("redirect_uri")
+
+        provider = build_oauth_provider(
+            server_url,
+            client_id=client_id,
+            client_secret=client_secret,
+            client_name=pre_args.oauth_client_name,
+            scope=pre_args.oauth_scope,
+            redirect_uri=pending_redirect or pre_args.oauth_redirect_uri,
+            flow="authorization_code",
+            manual_callback=True,  # never bind a listener: nothing waits here
+        )
+        if wanted[0] == "start":
+            out = anyio.run(_oauth_start, provider, server_url, transport)
+        else:
+            code, state, iss = parsed_finish
+            out = anyio.run(
+                _oauth_finish, provider, server_url, code, state, iss, transport
+            )
+        _emit_json(out)
+        sys.exit(0)
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - mapped to a JSON error + exit code
+        payload, code = _error_payload(exc)
+        _emit_json(payload)
+        sys.exit(code)
 
 
 # ---------------------------------------------------------------------------
@@ -5520,6 +6075,47 @@ def _build_main_parser() -> argparse.ArgumentParser:
              "the redirect URL back from stdin. For hosts with no reachable browser, "
              "e.g. a VPS over SSH.",
     )
+    pre.add_argument(
+        "--oauth-start",
+        action="store_true",
+        help="Begin an authorization without blocking: print one JSON object with "
+             "the authorization URL and save the PKCE verifier/state to disk "
+             "(0600; MCP2CLI_OAUTH_STATE_DIR overrides the location). Complete it "
+             "later with --oauth-finish.",
+    )
+    pre.add_argument(
+        "--oauth-finish",
+        default=None,
+        metavar="REDIRECT_URL",
+        help="Complete an authorization begun with --oauth-start: pass the URL the "
+             "browser was redirected to (or its query string; '-' reads stdin). "
+             "Exchanges the code for tokens and clears the saved state.",
+    )
+    pre.add_argument(
+        "--oauth-code",
+        default=None,
+        metavar="CODE",
+        help="With --oauth-state: finish an authorization from a raw code instead "
+             "of a redirect URL.",
+    )
+    pre.add_argument(
+        "--oauth-state",
+        default=None,
+        metavar="STATE",
+        help="State value that goes with --oauth-code.",
+    )
+    pre.add_argument(
+        "--auth-status",
+        action="store_true",
+        help="Print machine-readable credential state for the server as JSON "
+             "(exit 0 if authorized, 10 if not). Never prints secrets.",
+    )
+    pre.add_argument(
+        "--oauth-json",
+        action="store_true",
+        help="With the blocking --oauth flows, emit the authorization URL as a JSON "
+             'line {"event": "authorization_url", ...} on stderr instead of prose.',
+    )
     # Resource flags
     pre.add_argument(
         "--list-resources", action="store_true", help="List available resources"
@@ -5613,12 +6209,7 @@ def _setup_oauth(pre_args):
         )
         sys.exit(1)
     # Determine OAuth server URL for discovery
-    server_url = pre_args.mcp or pre_args.graphql
-    if not server_url and pre_args.spec:
-        if pre_args.spec.startswith("http"):
-            server_url = pre_args.spec
-        else:
-            server_url = pre_args.base_url
+    server_url = _resolve_oauth_server_url(pre_args)
     if not server_url:
         print(
             "Error: OAuth requires an HTTP URL (use --base-url with local spec files)",
@@ -5650,6 +6241,7 @@ def _setup_oauth(pre_args):
         redirect_uri=pre_args.oauth_redirect_uri,
         flow=flow,
         manual_callback=getattr(pre_args, "oauth_manual_callback", False),
+        json_events=getattr(pre_args, "oauth_json", False),
     )
 
 
@@ -6037,6 +6629,8 @@ def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
             file=sys.stderr,
         )
         sys.exit(1)
+    if _handle_oauth_commands(pre_args):
+        return
     oauth_provider = _setup_oauth(pre_args)
 
     if _handle_session_operations(
