@@ -99,6 +99,82 @@ on. That page will fail to load — nothing is listening on the loopback port �
 expected; only its address matters, because it carries the `code` and `state` parameters.
 PKCE and state verification are unchanged, so paste the URL unmodified.
 
+#### Non-interactive / split OAuth (`--oauth-start`, `--oauth-finish`, `--auth-status`)
+
+For callers that cannot hold a process open on stdin (services, agents, CI) the
+authorization can be split into two independent commands. Everything is JSON on
+**stdout** (one object per command); stderr stays empty on success.
+
+```bash
+# A — begin: prints the URL, persists code_verifier + state (0600), exits immediately
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-start
+# {"ok": true, "status": "authorization_required",
+#  "authorization_url": "https://auth.example.com/authorize?...", "state": "...",
+#  "redirect_uri": "http://127.0.0.1:41234/callback", "expires_at": 1767225600.0, ...}
+
+# ...the user opens the URL; the browser lands on redirect_uri?code=...&state=...
+
+# B — finish: any later process, given the redirect URL (or '-' to read it from stdin)
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-finish 'http://127.0.0.1:41234/callback?code=...&state=...'
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-code CODE --oauth-state STATE   # raw form
+
+# Is this server authorized? (exit 0 yes, 10 no)
+mcp2cli --mcp https://mcp.example.com/mcp --auth-status
+```
+
+* `--oauth-start` talks to the server once (an MCP `initialize` POST) so the SDK can
+  discover the authorization server and register a client; no listener is bound and no
+  browser is opened. If a valid token already exists it answers
+  `{"status": "already_authorized", ...}` and writes nothing.
+* The pending authorization (`pending.json`: state, PKCE verifier, redirect URI, discovered
+  metadata) lives in `<cache>/oauth/<sha256(url)[:16]>/` and is valid for 30 minutes.
+  `MCP2CLI_OAUTH_STATE_DIR` relocates it. `--oauth-finish` verifies `state`
+  (constant-time), exchanges the code, stores the tokens exactly like the blocking flow and
+  deletes the pending file. A failed exchange keeps it, so a redirect can be retried until
+  it expires.
+* Accepts the usual `--oauth-client-id/-secret/-scope/-redirect-uri/-client-name`; use
+  `--oauth-flow authorization_code` for a confidential client. `client_credentials` has no
+  interactive step and is rejected with `unsupported_flow`.
+* The existing blocking `--oauth` / `--oauth-manual-callback` behaviour is unchanged. Add
+  `--oauth-json` to make it print the URL as a JSON line
+  `{"event": "authorization_url", "flow": "...", "url": "..."}` on **stderr**.
+
+`--auth-status` output (never contains token values or the client secret):
+
+```json
+{"ok": true, "server_url": "...", "status": "valid", "authorized": true,
+ "has_tokens": true, "valid": true, "expired": false,
+ "expires_at": 1767225600.0, "expires_at_iso": "2026-01-01T00:00:00+00:00", "expires_in": 3412,
+ "has_refresh_token": true, "scope": "...",
+ "has_client_registration": true, "client_id": "...",
+ "pending_authorization": false, "pending_expires_at": null}
+```
+
+`status` is one of `valid`, `expired_refreshable`, `expired`, `pending`, `none`;
+`authorized` is true for `valid` and `expired_refreshable` (the next call refreshes).
+
+Errors are `{"ok": false, "error": {"code", "message", "detail"?, "traceback"?}}`:
+`message` is safe to show a user; `detail` is for logs; `traceback` appears only when
+`MCP2CLI_DEBUG` is set. Exit codes:
+
+| exit | `error.code` | meaning |
+|---|---|---|
+| 0 | – | success (`--auth-status`: authorized) |
+| 1 | `internal_error` | unexpected failure |
+| 2 | `usage` | bad flag combination / missing URL |
+| 10 | (`--auth-status` only) | not authorized (output is still a normal `ok` object) |
+| 11 | `no_pending_authorization` | `--oauth-finish` without a prior `--oauth-start` |
+| 12 | `state_mismatch` | redirect does not match the pending authorization |
+| 13 | `pending_expired` | pending authorization older than 30 min |
+| 14 | `token_exchange_failed` | token endpoint rejected the code |
+| 15 | `authorization_denied` | redirect carried `error=` |
+| 16 | `invalid_redirect` | redirect has no `code`/`state` |
+| 17 | `unsupported_flow` | client-credentials configuration |
+| 18 | `no_auth_challenge` | server answered without requesting auth |
+| 19 | `authorization_failed` | discovery/registration/network failure |
+
+Not implemented: the device-code grant.
+
 ### Secrets from environment or files
 
 Sensitive values (`--auth-header` values, `--oauth-client-id`, `--oauth-client-secret`) support
@@ -301,6 +377,7 @@ mcp2cli bake update petstore --cache-ttl 3600
 mcp2cli bake remove petstore
 mcp2cli bake install petstore             # creates ~/.local/bin/petstore wrapper
 mcp2cli bake install petstore --dir ./scripts/  # install wrapper to custom directory
+MCP2CLI_BIN_DIR=./scripts mcp2cli bake install petstore   # same, via env (--dir wins)
 ```
 
 Filtering options:
@@ -308,7 +385,12 @@ Filtering options:
 - `--exclude` — comma-separated glob patterns to blacklist tools (e.g. `"delete-*"`)
 - `--methods` — comma-separated HTTP methods to allow (e.g. `"GET,POST"`, OpenAPI only)
 
-Configs are stored in `~/.config/mcp2cli/baked.json`. Override with `MCP2CLI_CONFIG_DIR`.
+Configs are stored in `~/.config/mcp2cli/baked.json` (mode `0600`; it can hold client
+secrets). Override with `MCP2CLI_CONFIG_DIR`.
+
+`bake install` refuses to overwrite (or write through a symlink onto) a file it did not
+install, unless `--force`; `bake remove` likewise only deletes wrappers carrying mcp2cli's
+marker. With `--dir`/`MCP2CLI_BIN_DIR` nothing is written under `~/.local/bin`.
 
 `bake show` masks the credential values it knows about — the OAuth client secret and every `--auth-header` value — while leaving `env:`/`file:` references readable so the config stays diagnosable. Values baked in with `--env` are printed as stored, so scrub those before pasting the output if an env var carries a token.
 
