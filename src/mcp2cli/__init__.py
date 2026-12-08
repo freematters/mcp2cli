@@ -2127,7 +2127,8 @@ def _resolve_oauth_server_url(pre_args) -> str | None:
 
 
 def _handle_oauth_commands(pre_args, transport=None) -> bool:
-    """Run ``--auth-status`` / ``--oauth-start`` / ``--oauth-finish`` if requested.
+    """Run ``--auth-status`` / ``--auth-logout`` / ``--oauth-start`` / ``--oauth-finish``
+    if requested.
 
     Prints one JSON object on stdout and exits with a stable code; returns
     False (doing nothing) when none of them was asked for.
@@ -2137,6 +2138,7 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
         name
         for name, on in (
             ("status", pre_args.auth_status),
+            ("logout", pre_args.auth_logout),
             ("start", pre_args.oauth_start),
             ("finish", finish),
         )
@@ -2149,7 +2151,8 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
         if len(wanted) > 1:
             raise _OAuthCommandError(
                 "usage",
-                "--auth-status, --oauth-start and --oauth-finish are mutually exclusive.",
+                "--auth-status, --auth-logout, --oauth-start and --oauth-finish "
+                "are mutually exclusive.",
             )
         if pre_args.mcp_stdio:
             raise _OAuthCommandError("usage", "OAuth is not supported with --mcp-stdio.")
@@ -2165,6 +2168,17 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
             out = _oauth_status(server_url)
             _emit_oauth_json(out)
             sys.exit(0 if out["authorized"] else _OAUTH_EXIT_CODES["not_authorized"])
+
+        if wanted[0] == "logout":
+            # Idempotent: removing credentials that are not there is still success.
+            storage = FileTokenStorage(server_url)
+            storage.clear_tokens()
+            storage.clear_client_info()
+            storage.clear_pending()
+            _emit_oauth_json(
+                {"ok": True, "status": "logged_out", "server_url": server_url}
+            )
+            sys.exit(0)
 
         if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
             raise _OAuthCommandError(
@@ -3424,7 +3438,7 @@ def _handle_bake(argv: list[str]) -> None:
         print("Usage: mcp2cli bake <command> [options]\n")
         print("Commands:")
         print("  create    Save connection settings as a named baked tool")
-        print("  list      List all baked tools")
+        print("  list      List all baked tools (--json for machine-readable output)")
         print("  show      Show config for a baked tool (secrets masked)")
         print("  remove    Delete a baked tool")
         print("  update    Update settings on an existing baked tool")
@@ -3435,7 +3449,7 @@ def _handle_bake(argv: list[str]) -> None:
     rest = argv[1:]
     dispatch = {
         "create": _bake_create,
-        "list": lambda _: _bake_list(),
+        "list": _bake_list,
         "show": _bake_show,
         "remove": _bake_remove,
         "update": _bake_update,
@@ -3545,8 +3559,31 @@ def _bake_create(argv: list[str]) -> None:
     print(f"Baked tool '{args.name}' created.")
 
 
-def _bake_list() -> None:
+def _bake_list(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="mcp2cli bake list")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help='Machine-readable output: {"ok": true, "tools": [...]}',
+    )
+    args = p.parse_args(argv or [])
     configs = _load_baked_all()
+    if args.json:
+        tools = []
+        for name, cfg in sorted(configs.items()):
+            tool = {
+                "name": name,
+                "source_type": cfg.get("source_type"),
+                "source": cfg.get("source"),
+                "transport": cfg.get("transport", "auto"),
+                "oauth": bool(cfg.get("oauth")),
+            }
+            for key in ("description", "wrapper_path"):
+                if cfg.get(key):
+                    tool[key] = cfg[key]
+            tools.append(tool)
+        print(json.dumps({"ok": True, "tools": tools}, ensure_ascii=False))
+        return
     if not configs:
         print("No baked tools.")
         return
@@ -6162,6 +6199,13 @@ def _build_main_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print machine-readable credential state for the server as JSON "
              "(exit 0 if authorized, 10 if not). Never prints secrets.",
+    )
+    pre.add_argument(
+        "--auth-logout",
+        action="store_true",
+        help="Delete the server's stored OAuth tokens, client registration and "
+             "pending authorization, then print "
+             '{"ok": true, "status": "logged_out", ...} (exit 0, idempotent).',
     )
     pre.add_argument(
         "--oauth-json",

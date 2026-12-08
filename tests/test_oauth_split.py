@@ -438,3 +438,55 @@ class TestBlockingFlowJsonEvents:
         )
         anyio.run(provider.context.redirect_handler, "https://as.example.com/authorize?x=1")
         assert "Open this URL in a browser" in capsys.readouterr().err
+
+
+class TestAuthLogout:
+    def test_logout_removes_tokens_client_and_pending(self, server, env):
+        r, start = run(env, "--mcp", server.mcp_url, "--oauth-start")
+        run(env, "--mcp", server.mcp_url, "--oauth-finish", _redirect(start))
+        # authorized + client registered; start again leaves a pending file
+        r, st = run(env, "--mcp", server.mcp_url, "--auth-status")
+        assert st["authorized"] and st["has_client_registration"]
+        cache = __import__("pathlib").Path(env["MCP2CLI_CACHE_DIR"]) / "oauth"
+        (d,) = list(cache.iterdir())
+        (d / "pending.json").write_text('{"state": "x"}')
+
+        r, out = run(env, "--mcp", server.mcp_url, "--auth-logout")
+        assert r.returncode == 0, r.stderr
+        assert out == {"ok": True, "status": "logged_out", "server_url": server.mcp_url}
+        assert sorted(p.name for p in d.iterdir()) == []
+
+        r, st = run(env, "--mcp", server.mcp_url, "--auth-status")
+        assert r.returncode == 10
+        assert st["status"] == "none" and st["has_client_registration"] is False
+        assert st["pending_authorization"] is False
+
+    def test_logout_is_idempotent_and_scoped_to_one_server(self, server, env):
+        r, out = run(env, "--mcp", "http://127.0.0.1:9/mcp", "--auth-logout")
+        assert r.returncode == 0 and out["status"] == "logged_out"
+        # other server's credentials survive
+        r, start = run(env, "--mcp", server.mcp_url, "--oauth-start")
+        run(env, "--mcp", server.mcp_url, "--oauth-finish", _redirect(start))
+        run(env, "--mcp", "http://127.0.0.1:9/mcp", "--auth-logout")
+        r, st = run(env, "--mcp", server.mcp_url, "--auth-status")
+        assert r.returncode == 0 and st["authorized"] is True
+
+    def test_logout_removes_relocated_pending(self, server, env, tmp_path):
+        env = dict(env, MCP2CLI_OAUTH_STATE_DIR=str(tmp_path / "state"))
+        run(env, "--mcp", server.mcp_url, "--oauth-start")
+        assert list((tmp_path / "state").glob("*/pending.json"))
+        r, out = run(env, "--mcp", server.mcp_url, "--auth-logout")
+        assert r.returncode == 0
+        assert not list((tmp_path / "state").glob("*/pending.json"))
+
+    def test_logout_mutually_exclusive_and_stdio_rejected(self, env):
+        r, out = run(env, "--mcp", "http://127.0.0.1:9/mcp", "--auth-logout", "--auth-status")
+        assert r.returncode == 2 and out["error"]["code"] == "usage"
+        r, out = run(env, "--mcp-stdio", "echo", "--auth-logout")
+        assert r.returncode == 2 and out["error"]["code"] == "usage"
+
+    def test_logout_in_help(self, env):
+        r = subprocess.run(
+            [sys.executable, "-m", "mcp2cli", "--help"], capture_output=True, text=True, env=env
+        )
+        assert "--auth-logout" in r.stdout

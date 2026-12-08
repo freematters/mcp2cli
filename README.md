@@ -99,7 +99,7 @@ on. That page will fail to load — nothing is listening on the loopback port �
 expected; only its address matters, because it carries the `code` and `state` parameters.
 PKCE and state verification are unchanged, so paste the URL unmodified.
 
-#### Non-interactive / split OAuth (`--oauth-start`, `--oauth-finish`, `--auth-status`)
+#### Non-interactive / split OAuth (`--oauth-start`, `--oauth-finish`, `--auth-status`, `--auth-logout`)
 
 For callers that cannot hold a process open on stdin (services, agents, CI) the
 authorization can be split into two independent commands. Everything is JSON on
@@ -120,7 +120,16 @@ mcp2cli --mcp https://mcp.example.com/mcp --oauth-code CODE --oauth-state STATE 
 
 # Is this server authorized? (exit 0 yes, 10 no)
 mcp2cli --mcp https://mcp.example.com/mcp --auth-status
+
+# Forget this server: delete tokens, client registration (DCR) and pending state
+mcp2cli --mcp https://mcp.example.com/mcp --auth-logout
+# {"ok": true, "status": "logged_out", "server_url": "https://mcp.example.com/mcp"}
 ```
+
+* `--auth-logout` is mutually exclusive with the other flags of this family, touches only
+  that server's credentials (including a pending file relocated by
+  `MCP2CLI_OAUTH_STATE_DIR`), and is idempotent: nothing to delete is still
+  `logged_out`, exit 0. It never contacts the server (no token revocation).
 
 * `--oauth-start` talks to the server once (an MCP `initialize` POST) so the SDK can
   discover the authorization server and register a client; no listener is bound and no
@@ -159,7 +168,7 @@ Errors are `{"ok": false, "error": {"code", "message", "detail"?, "traceback"?}}
 
 | exit | `error.code` | meaning |
 |---|---|---|
-| 0 | – | success (`--auth-status`: authorized) |
+| 0 | – | success (`--auth-status`: authorized; `--auth-logout`: credentials removed or absent) |
 | 1 | `internal_error` | unexpected failure |
 | 2 | `usage` | bad flag combination / missing URL |
 | 10 | (`--auth-status` only) | not authorized (output is still a normal `ok` object) |
@@ -372,6 +381,7 @@ mcp2cli @myfs search-files --path /tmp --pattern "**/*.md"   # pattern is a glob
 
 # Manage baked tools
 mcp2cli bake list                         # show all baked tools
+mcp2cli bake list --json                  # {"ok": true, "tools": [{name, source_type, source, transport, oauth, description?, wrapper_path?}]}
 mcp2cli bake show petstore                # show config (secrets masked)
 mcp2cli bake update petstore --cache-ttl 3600
 mcp2cli bake remove petstore

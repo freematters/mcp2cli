@@ -13,6 +13,11 @@
 - Structured output for the new commands: `{"ok": true, ...}` or
   `{"ok": false, "error": {"code", "message", "detail"}}` with stable exit codes;
   `--oauth-json` emits the URL of the blocking flows as a JSON line on stderr.
+- `--auth-logout`: deletes the server's tokens, client registration (DCR) and pending
+  authorization; prints `{"ok": true, "status": "logged_out", "server_url": ...}`, exit 0
+  (idempotent; mutually exclusive with `--auth-status/--oauth-start/--oauth-finish`).
+- `bake list --json`: `{"ok": true, "tools": [{name, source_type, source, transport, oauth,
+  description?, wrapper_path?}]}`; no secrets. Without `--json` the table is unchanged.
 - `bake install`: `MCP2CLI_BIN_DIR` default destination, `--force`.
 
 ### Changed

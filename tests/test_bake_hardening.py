@@ -128,3 +128,36 @@ class TestInstallDestination:
         )
         assert r.returncode == 0, r.stderr
         assert (tmp_path / "cfg" / "baked.json").stat().st_mode & 0o777 == 0o600
+
+
+class TestBakeListJson:
+    def test_json_envelope_fields(self, baked, tmp_path, capsys):
+        mcp2cli._save_baked_all({
+            "b-tool": {"source_type": "mcp", "source": "https://x.example/mcp",
+                       "transport": "streamable", "oauth": True, "description": "d",
+                       "oauth_client_secret": "TOPSECRET",
+                       "auth_headers": [["Authorization", "Bearer TOPSECRET"]],
+                       "wrapper_path": "/opt/bin/b-tool"},
+            "a-tool": {"source_type": "mcp_stdio", "source": "python srv.py"},
+        })
+        mcp2cli._handle_bake(["list", "--json"])
+        raw = capsys.readouterr().out
+        assert "TOPSECRET" not in raw
+        out = __import__("json").loads(raw)
+        assert out["ok"] is True
+        a, b = out["tools"]  # sorted by name
+        assert a == {"name": "a-tool", "source_type": "mcp_stdio", "source": "python srv.py",
+                     "transport": "auto", "oauth": False}
+        assert b == {"name": "b-tool", "source_type": "mcp", "source": "https://x.example/mcp",
+                     "transport": "streamable", "oauth": True, "description": "d",
+                     "wrapper_path": "/opt/bin/b-tool"}
+
+    def test_json_empty(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(mcp2cli, "BAKED_FILE", tmp_path / "none.json")
+        mcp2cli._handle_bake(["list", "--json"])
+        assert __import__("json").loads(capsys.readouterr().out) == {"ok": True, "tools": []}
+
+    def test_table_output_unchanged_without_json(self, baked, capsys):
+        mcp2cli._handle_bake(["list"])
+        out = capsys.readouterr().out
+        assert out.startswith("Name") and "tool" in out and "{" not in out
