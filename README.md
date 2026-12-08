@@ -99,6 +99,91 @@ on. That page will fail to load — nothing is listening on the loopback port �
 expected; only its address matters, because it carries the `code` and `state` parameters.
 PKCE and state verification are unchanged, so paste the URL unmodified.
 
+#### Non-interactive / split OAuth (`--oauth-start`, `--oauth-finish`, `--auth-status`, `--auth-logout`)
+
+For callers that cannot hold a process open on stdin (services, agents, CI) the
+authorization can be split into two independent commands. Everything is JSON on
+**stdout** (one object per command); stderr stays empty on success.
+
+```bash
+# A — begin: prints the URL, persists code_verifier + state (0600), exits immediately
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-start
+# {"ok": true, "status": "authorization_required",
+#  "authorization_url": "https://auth.example.com/authorize?...", "state": "...",
+#  "redirect_uri": "http://127.0.0.1:41234/callback", "expires_at": 1767225600.0, ...}
+
+# ...the user opens the URL; the browser lands on redirect_uri?code=...&state=...
+
+# B — finish: any later process, given the redirect URL (or '-' to read it from stdin)
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-finish 'http://127.0.0.1:41234/callback?code=...&state=...'
+mcp2cli --mcp https://mcp.example.com/mcp --oauth-code CODE --oauth-state STATE   # raw form
+
+# Is this server authorized? (exit 0 yes, 10 no)
+mcp2cli --mcp https://mcp.example.com/mcp --auth-status
+
+# Forget this server: delete tokens, client registration (DCR) and pending state
+mcp2cli --mcp https://mcp.example.com/mcp --auth-logout
+# {"ok": true, "status": "logged_out", "server_url": "https://mcp.example.com/mcp"}
+```
+
+* `--auth-logout` is mutually exclusive with the other flags of this family, touches only
+  that server's credentials (including a pending file relocated by
+  `MCP2CLI_OAUTH_STATE_DIR`), and is idempotent: nothing to delete is still
+  `logged_out`, exit 0. It never contacts the server (no token revocation).
+
+* `--oauth-start` talks to the server once (an MCP `initialize` POST) so the SDK can
+  discover the authorization server and register a client; no listener is bound and no
+  browser is opened. If a valid token already exists it answers
+  `{"status": "already_authorized", ...}` and writes nothing.
+* The pending authorization (`pending.json`: state, PKCE verifier, redirect URI, discovered
+  metadata) lives in `<cache>/oauth/<sha256(url)[:16]>/` and is valid for 30 minutes.
+  `MCP2CLI_OAUTH_STATE_DIR` relocates it. `--oauth-finish` verifies `state`
+  (constant-time), exchanges the code, stores the tokens exactly like the blocking flow and
+  deletes the pending file. A failed exchange keeps it, so a redirect can be retried until
+  it expires.
+* Accepts the usual `--oauth-client-id/-secret/-scope/-redirect-uri/-client-name`; use
+  `--oauth-flow authorization_code` for a confidential client. `client_credentials` has no
+  interactive step and is rejected with `unsupported_flow`.
+* The existing blocking `--oauth` / `--oauth-manual-callback` behaviour is unchanged. Add
+  `--oauth-json` to make it print the URL as a JSON line
+  `{"event": "authorization_url", "flow": "...", "url": "..."}` on **stderr**.
+
+`--auth-status` output (never contains token values or the client secret):
+
+```json
+{"ok": true, "server_url": "...", "status": "valid", "authorized": true,
+ "has_tokens": true, "valid": true, "expired": false,
+ "expires_at": 1767225600.0, "expires_at_iso": "2026-01-01T00:00:00+00:00", "expires_in": 3412,
+ "has_refresh_token": true, "scope": "...",
+ "has_client_registration": true, "client_id": "...",
+ "pending_authorization": false, "pending_expires_at": null}
+```
+
+`status` is one of `valid`, `expired_refreshable`, `expired`, `pending`, `none`;
+`authorized` is true for `valid` and `expired_refreshable` (the next call refreshes).
+
+Errors are `{"ok": false, "error": {"code", "message", "detail"?, "traceback"?}}`:
+`message` is safe to show a user; `detail` is for logs; `traceback` appears only when
+`MCP2CLI_DEBUG` is set. Exit codes:
+
+| exit | `error.code` | meaning |
+|---|---|---|
+| 0 | – | success (`--auth-status`: authorized; `--auth-logout`: credentials removed or absent) |
+| 1 | `internal_error` | unexpected failure |
+| 2 | `usage` | bad flag combination / missing URL |
+| 10 | (`--auth-status` only) | not authorized (output is still a normal `ok` object) |
+| 11 | `no_pending_authorization` | `--oauth-finish` without a prior `--oauth-start` |
+| 12 | `state_mismatch` | redirect does not match the pending authorization |
+| 13 | `pending_expired` | pending authorization older than 30 min |
+| 14 | `token_exchange_failed` | token endpoint rejected the code |
+| 15 | `authorization_denied` | redirect carried `error=` |
+| 16 | `invalid_redirect` | redirect has no `code`/`state` |
+| 17 | `unsupported_flow` | client-credentials configuration |
+| 18 | `no_auth_challenge` | server answered without requesting auth |
+| 19 | `authorization_failed` | discovery/registration/network failure |
+
+Not implemented: the device-code grant.
+
 ### Secrets from environment or files
 
 Sensitive values (`--auth-header` values, `--oauth-client-id`, `--oauth-client-secret`) support
@@ -296,11 +381,13 @@ mcp2cli @myfs search-files --path /tmp --pattern "**/*.md"   # pattern is a glob
 
 # Manage baked tools
 mcp2cli bake list                         # show all baked tools
+mcp2cli bake list --json                  # {"ok": true, "tools": [{name, source_type, source, transport, oauth, description?, wrapper_path?}]}
 mcp2cli bake show petstore                # show config (secrets masked)
 mcp2cli bake update petstore --cache-ttl 3600
 mcp2cli bake remove petstore
 mcp2cli bake install petstore             # creates ~/.local/bin/petstore wrapper
 mcp2cli bake install petstore --dir ./scripts/  # install wrapper to custom directory
+MCP2CLI_BIN_DIR=./scripts mcp2cli bake install petstore   # same, via env (--dir wins)
 ```
 
 Filtering options:
@@ -308,9 +395,83 @@ Filtering options:
 - `--exclude` — comma-separated glob patterns to blacklist tools (e.g. `"delete-*"`)
 - `--methods` — comma-separated HTTP methods to allow (e.g. `"GET,POST"`, OpenAPI only)
 
-Configs are stored in `~/.config/mcp2cli/baked.json`. Override with `MCP2CLI_CONFIG_DIR`.
+Configs are stored in `~/.config/mcp2cli/baked.json` (mode `0600`; it can hold client
+secrets). Override with `MCP2CLI_CONFIG_DIR`.
+
+`bake install` refuses to overwrite (or write through a symlink onto) a file it did not
+install, unless `--force`; `bake remove` likewise only deletes wrappers carrying mcp2cli's
+marker. With `--dir`/`MCP2CLI_BIN_DIR` nothing is written under `~/.local/bin`.
 
 `bake show` masks the credential values it knows about — the OAuth client secret and every `--auth-header` value — while leaving `env:`/`file:` references readable so the config stays diagnosable. Values baked in with `--env` are printed as stored, so scrub those before pasting the output if an env var carries a token.
+
+### Server verbs — register, list, authorize, remove in one namespace
+
+`bake create` + `bake install` + the `--oauth-*` flags are three mental steps; the
+`server` group collapses them into the four verbs a manager UI or agent actually
+thinks in. Every verb prints one JSON object on **stdout** (stderr stays empty on
+success):
+
+```bash
+# Register a server: writes its baked config AND installs its wrapper
+mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth
+# {"ok": true, "name": "figma", "baked_name": "mcp-figma",
+#  "source": "https://mcp.figma.com/mcp", "oauth": true, "wrapper_path": ".../bin/mcp-figma"}
+mcp2cli server add internal --url https://mcp.internal/mcp --header "X-Team:core"
+mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth --force  # re-register
+
+# List registered servers, each already carrying its credential state
+mcp2cli server list --json
+# {"ok": true, "servers": [{"name": "figma", "source_type": "mcp",
+#   "source": "...", "oauth": true, "authorized": false, "wrapper_path": "..."}]}
+mcp2cli server list                      # human table
+
+# Authorize (split flow: no browser, no blocking)
+mcp2cli server auth figma                # -> {"status": "authorization_required", "authorization_url": ...}
+mcp2cli server auth figma --redirect 'http://127.0.0.1:41234/callback?code=...&state=...'
+mcp2cli server auth figma --status       # exit 0 authorized / 10 not
+
+# Remove; --purge-credentials also deletes the stored tokens/client registration
+mcp2cli server remove figma
+mcp2cli server remove figma --purge-credentials
+```
+
+* **Names are prefixed.** `<name>` (e.g. `figma`) must match `[a-z][a-z0-9-]*`; the
+  stored baked tool is `<prefix><name>`. The prefix comes from
+  **`MCP2CLI_NAME_PREFIX`** (default `mcp-`), so a caller can namespace its entries
+  (e.g. `MCP2CLI_NAME_PREFIX=srv_`) without colliding with hand-made `bake` entries.
+  `server list` and the other verbs only ever see entries carrying the prefix.
+* **Why `server`:** the verbs all operate on one object — a registered MCP server
+  (its baked config, its credentials, its wrapper). The name is only intercepted as
+  the *first* argument, exactly like `bake`, so a tool that happens to be called
+  `server` stays reachable as `mcp2cli --mcp URL server`.
+* **`add` is `bake create` + `bake install` and nothing else.** It reuses the same
+  functions in-process (no subprocess): one command writes the baked config *and*
+  installs the `@<name>` wrapper (into `$MCP2CLI_BIN_DIR`, else `~/.local/bin`).
+  Re-adding an existing name needs `--force`; that rewrites the connection settings
+  but keeps the entry's baked OAuth client id/secret, and never touches the token
+  cache (credentials live under the cache, keyed by URL). If the config is written but
+  the wrapper install fails (e.g. a foreign file sits at the destination), the command
+  exits `22` and tells you to re-run with `--force`.
+* **`auth` is the split-OAuth flow, by name** — the same engine as
+  `--oauth-start` / `--oauth-finish` / `--auth-status`, with the URL and any client
+  settings read from the registered entry. Output shape and exit codes are identical.
+* **`remove` is `bake remove`.** With `--purge-credentials` it runs the `--auth-logout`
+  equivalent **first** (only for an HTTP source); if that fails the whole command aborts
+  and the entry is left untouched.
+* Directories are still located only by `MCP2CLI_CONFIG_DIR` / `MCP2CLI_CACHE_DIR` /
+  `MCP2CLI_BIN_DIR`; no freeman-specific path is compiled in.
+
+Exit codes for the group (the `--auth-status` code `10` also applies to
+`server auth <name> --status`):
+
+| exit | `error.code` | meaning |
+|---|---|---|
+| 0 | – | success |
+| 2 | `usage` | bad flags / invalid name / unknown subcommand |
+| 20 | `no_such_server` | `auth`/`remove` on an unregistered name |
+| 21 | `server_exists` | `add` without `--force` on an existing name |
+| 22 | `install_failed` | config written, wrapper not installed |
+| 23 | `logout_failed` | `remove --purge-credentials` could not delete credentials; nothing changed |
 
 ### Usage-aware tool ranking
 
@@ -455,6 +616,16 @@ Bake mode:
   bake remove NAME          Delete a baked tool
   bake install NAME         Create ~/.local/bin wrapper script
   @NAME [args]              Run a baked tool (e.g. mcp2cli @petstore --list)
+
+Server verbs (freeman patch) — one namespace for register/list/auth/remove:
+  server add NAME --url URL [--oauth] [--header NAME:VALUE] [--force]
+  server list [--json]      List servers with credential state
+  server auth NAME [--redirect URL | --status]
+  server remove NAME [--purge-credentials]
+
+  Entries are stored as '<prefix><name>'; the prefix is $MCP2CLI_NAME_PREFIX
+  (default: mcp-). Each verb prints one JSON object on stdout and uses the
+  exit codes in the "Server verbs" section.
 ```
 
 Subcommands and their flags are generated dynamically from the spec or MCP server tool definitions. Run `<subcommand> --help` for details.

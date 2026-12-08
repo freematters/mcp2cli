@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -1049,6 +1049,16 @@ def _resolve_sort_mode(explicit_sort: str | None, source_hash: str) -> str:
 OAUTH_DIR = CACHE_DIR / "oauth"
 
 
+def _oauth_state_root() -> Path:
+    """Where in-flight split-OAuth state (``pending.json``) is kept.
+
+    Defaults to the OAuth cache; ``MCP2CLI_OAUTH_STATE_DIR`` overrides it so a
+    caller can keep the PKCE verifier somewhere it owns.
+    """
+    override = os.environ.get("MCP2CLI_OAUTH_STATE_DIR")
+    return Path(override) if override else OAUTH_DIR
+
+
 class FileTokenStorage:
     """File-based token storage for OAuth tokens and client info.
 
@@ -1076,6 +1086,30 @@ class FileTokenStorage:
         self._tokens_path = self._dir / "tokens.json"
         self._tokens_meta_path = self._dir / "tokens_meta.json"
         self._client_path = self._dir / "client.json"
+        # Split-OAuth state (``--oauth-start`` -> ``--oauth-finish``). Lives
+        # beside the tokens unless MCP2CLI_OAUTH_STATE_DIR relocates it.
+        state_root = _oauth_state_root()
+        if state_root == OAUTH_DIR:
+            self._pending_path = self._dir / "pending.json"
+        else:
+            _make_private_dir(state_root)
+            _make_private_dir(state_root / key)
+            self._pending_path = state_root / key / "pending.json"
+
+    def write_pending(self, record: dict) -> None:
+        """Persist an in-flight authorization (PKCE verifier + state), 0600."""
+        _write_private_file(self._pending_path, json.dumps(record))
+
+    def read_pending(self) -> dict | None:
+        try:
+            data = json.loads(self._pending_path.read_text())
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def clear_pending(self) -> None:
+        with suppress(FileNotFoundError):
+            self._pending_path.unlink()
 
     async def get_tokens(self):
         from mcp.shared.auth import OAuthToken
@@ -1331,6 +1365,7 @@ def build_oauth_provider(
     redirect_uri: str | None = None,
     flow: str = "auto",
     manual_callback: bool = False,
+    json_events: bool = False,
 ) -> "httpx.Auth":
     """Build an OAuth provider for HTTP connections.
 
@@ -1607,6 +1642,15 @@ def build_oauth_provider(
         # registered and sent, so the remote browser's final URL carries
         # code+state even though no listener exists on that port. (Issue #71.)
         async def redirect_handler(auth_url: str) -> None:
+            if json_events:
+                print(
+                    json.dumps(
+                        {"event": "authorization_url", "flow": "manual_callback", "url": auth_url}
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
             print(
                 "Open this URL in a browser on any machine and authorize:",
                 file=sys.stderr,
@@ -1640,6 +1684,16 @@ def build_oauth_provider(
             server = HTTPServer((callback_host, port), _CallbackHandler)
 
         async def redirect_handler(auth_url: str) -> None:
+            if json_events:
+                print(
+                    json.dumps(
+                        {"event": "authorization_url", "flow": "browser", "url": auth_url}
+                    ),
+                    file=sys.stderr,
+                    flush=True,
+                )
+                webbrowser.open(auth_url)
+                return
             print("Opening browser for authorization...", file=sys.stderr)
             print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
             webbrowser.open(auth_url)
@@ -1670,6 +1724,546 @@ def build_oauth_provider(
         redirect_handler=redirect_handler,
         callback_handler=callback_handler,
     )
+
+
+# ---------------------------------------------------------------------------
+# Split (non-interactive) OAuth: --oauth-start / --oauth-finish / --auth-status
+# ---------------------------------------------------------------------------
+#
+# The blocking flows above keep the PKCE ``code_verifier`` and ``state`` in
+# process memory, so the authorization cannot outlive the process that began
+# it. The commands below persist that state (``pending.json``, 0600) so the
+# flow can be driven by two independent invocations -- e.g. a service that
+# shows the URL to a user and later receives the redirect back.
+#
+# All of them speak JSON on stdout: one object, ``{"ok": true, ...}`` on
+# success and ``{"ok": false, "error": {...}}`` on failure, with a stable
+# ``error.code`` and exit code (see README "Split OAuth").
+
+OAUTH_PENDING_TTL = 1800  # seconds a started authorization stays finishable
+
+_OAUTH_EXIT_CODES = {
+    "usage": 2,
+    "not_authorized": 10,
+    "no_pending_authorization": 11,
+    "state_mismatch": 12,
+    "pending_expired": 13,
+    "token_exchange_failed": 14,
+    "authorization_denied": 15,
+    "invalid_redirect": 16,
+    "unsupported_flow": 17,
+    "no_auth_challenge": 18,
+    "authorization_failed": 19,
+}
+
+# Exit codes for the `server` verb group (freeman patch). Kept apart from the
+# OAuth table so each family of commands stays documented on its own, but the
+# lookup below sees one merged map.
+_SERVER_EXIT_CODES = {
+    "no_such_server": 20,
+    "server_exists": 21,
+    "install_failed": 22,
+    "logout_failed": 23,
+}
+
+
+class _OAuthCommandError(Exception):
+    """A CLI command failure: ``message`` is for the user, ``detail`` for debugging."""
+
+    def __init__(self, code: str, message: str, detail: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail
+
+    @property
+    def exit_code(self) -> int:
+        return _OAUTH_EXIT_CODES.get(self.code) or _SERVER_EXIT_CODES.get(self.code, 1)
+
+
+class _AuthorizationPending(Exception):
+    """Raised from the callback handler to abort the SDK flow after the URL is out."""
+
+
+def _emit_oauth_json(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _emit_structured(obj: dict) -> None:
+    """One compact JSON object on stdout — the contract shared by CLI verbs."""
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _error_payload(exc: BaseException) -> tuple[dict, int]:
+    if isinstance(exc, _OAuthCommandError):
+        err: dict = {"code": exc.code, "message": exc.message}
+        if exc.detail:
+            err["detail"] = exc.detail
+        code = exc.exit_code
+    else:
+        err = {
+            "code": "internal_error",
+            "message": "Unexpected error while handling the OAuth command.",
+            "detail": f"{type(exc).__name__}: {exc}",
+        }
+        code = 1
+    if os.environ.get("MCP2CLI_DEBUG"):
+        import traceback
+
+        err["traceback"] = "".join(
+            traceback.format_exception(type(exc), exc, exc.__traceback__)
+        )
+    return {"ok": False, "error": err}, code
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def _oauth_status(server_url: str, now: float | None = None) -> dict:
+    """Machine-readable credential state for ``server_url``. Never includes secrets."""
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    now = time.time() if now is None else now
+    storage = FileTokenStorage(server_url)
+
+    tokens = None
+    if storage._tokens_path.exists():
+        try:
+            tokens = OAuthToken(**json.loads(storage._tokens_path.read_text()))
+        except Exception:
+            tokens = None
+    client = None
+    if storage._client_path.exists():
+        try:
+            client = OAuthClientInformationFull(
+                **json.loads(storage._client_path.read_text())
+            )
+        except Exception:
+            client = None
+
+    expires_at = storage.get_expires_at() if tokens else None
+    has_tokens = tokens is not None and bool(tokens.access_token)
+    expired = bool(has_tokens and expires_at is not None and now > expires_at)
+    has_refresh = bool(tokens and tokens.refresh_token)
+    valid = has_tokens and not expired
+    refreshable = has_tokens and expired and has_refresh and client is not None
+    pending = storage.read_pending()
+    pending_live = bool(pending and pending.get("expires_at", 0) > now)
+
+    if valid:
+        state = "valid"
+    elif refreshable:
+        state = "expired_refreshable"
+    elif has_tokens:
+        state = "expired"
+    elif pending_live:
+        state = "pending"
+    else:
+        state = "none"
+    return {
+        "ok": True,
+        "server_url": server_url,
+        "status": state,
+        "authorized": valid or refreshable,
+        "has_tokens": has_tokens,
+        "valid": valid,
+        "expired": expired,
+        "expires_at": expires_at,
+        "expires_at_iso": _iso(expires_at),
+        "expires_in": None if expires_at is None else max(0, int(expires_at - now)),
+        "has_refresh_token": has_refresh,
+        "scope": tokens.scope if tokens else None,
+        "has_client_registration": client is not None,
+        "client_id": client.client_id if client else None,
+        "pending_authorization": pending_live,
+        "pending_expires_at": pending.get("expires_at") if pending_live else None,
+    }
+
+
+@contextmanager
+def _capture_pkce(sink: dict):
+    """Record the PKCE verifier the SDK generates for the next authorization.
+
+    The SDK keeps ``code_verifier`` in a local variable of
+    ``_perform_authorization_code_grant`` and offers no hook to read it; it is
+    the one piece of state a split flow cannot do without. Wrap
+    ``PKCEParameters`` in the SDK's oauth2 module for the duration of the call.
+    """
+    from mcp.client.auth import oauth2 as _sdk
+
+    original = _sdk.PKCEParameters
+
+    class _Capturing(original):  # type: ignore[misc, valid-type]
+        @classmethod
+        def generate(cls):
+            params = original.generate()
+            sink["code_verifier"] = params.code_verifier
+            return params
+
+    _sdk.PKCEParameters = _Capturing
+    try:
+        yield
+    finally:
+        _sdk.PKCEParameters = original
+
+
+@contextmanager
+def _quiet_sdk_auth_logging():
+    """The SDK logs a traceback for the exception we use to abort the flow."""
+    import logging
+
+    log = logging.getLogger("mcp.client.auth")
+    previous = log.level
+    log.setLevel(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        log.setLevel(previous)
+
+
+def _oauth_user_error(exc: BaseException) -> _OAuthCommandError:
+    if isinstance(exc, _OAuthCommandError):
+        return exc
+    return _OAuthCommandError(
+        "authorization_failed",
+        "Could not start authorization; the server's OAuth endpoints did not respond as expected.",
+        f"{type(exc).__name__}: {exc}",
+    )
+
+
+async def _oauth_start(provider, server_url: str, transport=None) -> dict:
+    """Begin an authorization: obtain the URL, persist verifier/state, return."""
+    storage = provider.context.storage
+    ctx = provider.context
+    pkce: dict = {}
+    started: dict = {}
+
+    async def redirect_handler(auth_url: str) -> None:
+        state = parse_qs(urlparse(auth_url).query).get("state", [None])[0]
+        verifier = pkce.get("code_verifier")
+        if not state or not verifier:
+            raise _OAuthCommandError(
+                "authorization_failed",
+                "Could not capture the authorization state from the MCP SDK.",
+                "state or code_verifier missing from the SDK authorization step",
+            )
+        now = time.time()
+        record = {
+            "version": 1,
+            "server_url": server_url,
+            "state": state,
+            "code_verifier": verifier,
+            "authorization_url": auth_url,
+            "redirect_uri": str(ctx.client_metadata.redirect_uris[0]),
+            "client_id": ctx.client_info.client_id if ctx.client_info else None,
+            "scope": ctx.client_metadata.scope,
+            "created_at": now,
+            "expires_at": now + OAUTH_PENDING_TTL,
+            "protocol_version": ctx.protocol_version,
+            "auth_server_url": ctx.auth_server_url,
+            "oauth_metadata": (
+                json.loads(ctx.oauth_metadata.model_dump_json())
+                if ctx.oauth_metadata
+                else None
+            ),
+            "protected_resource_metadata": (
+                json.loads(ctx.protected_resource_metadata.model_dump_json())
+                if ctx.protected_resource_metadata
+                else None
+            ),
+        }
+        storage.write_pending(record)
+        started.update(record)
+
+    async def callback_handler():
+        raise _AuthorizationPending()
+
+    ctx.redirect_handler = redirect_handler
+    ctx.callback_handler = callback_handler
+
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "mcp2cli", "version": __version__},
+        },
+    }
+    headers = {"Accept": "application/json, text/event-stream"}
+    try:
+        with _capture_pkce(pkce), _quiet_sdk_auth_logging():
+            async with httpx.AsyncClient(
+                auth=provider, timeout=30, transport=transport
+            ) as client:
+                resp = await client.post(server_url, json=body, headers=headers)
+    except _AuthorizationPending:
+        return {
+            "ok": True,
+            "status": "authorization_required",
+            "server_url": server_url,
+            "authorization_url": started["authorization_url"],
+            "state": started["state"],
+            "redirect_uri": started["redirect_uri"],
+            "expires_at": started["expires_at"],
+            "expires_at_iso": _iso(started["expires_at"]),
+        }
+    except Exception as exc:
+        raise _oauth_user_error(exc) from exc
+
+    if resp.status_code < 400:
+        out = _oauth_status(server_url)
+        out["status"] = "already_authorized" if out["authorized"] else out["status"]
+        return out
+    raise _OAuthCommandError(
+        "no_auth_challenge",
+        f"The server answered HTTP {resp.status_code} without starting an OAuth flow.",
+        f"POST {server_url} -> {resp.status_code}",
+    )
+
+
+def _parse_finish_input(
+    redirect: str | None, code: str | None, state: str | None
+) -> tuple[str, str, str | None]:
+    """Normalize ``--oauth-finish`` / ``--oauth-code`` input to ``(code, state, iss)``."""
+    if code is not None:
+        if not state:
+            raise _OAuthCommandError(
+                "usage", "--oauth-code requires --oauth-state."
+            )
+        return code, state, None
+    text = (redirect or "").strip().strip("'\"")
+    params = parse_qs(urlparse(text).query or text)
+    if "error" in params:
+        desc = params.get("error_description", [""])[0]
+        raise _OAuthCommandError(
+            "authorization_denied",
+            "The authorization server reported an error"
+            + (f": {desc}" if desc else "."),
+            f"error={params['error'][0]}",
+        )
+    try:
+        return _parse_oauth_callback_input(text)
+    except ValueError as exc:
+        raise _OAuthCommandError("invalid_redirect", str(exc)) from exc
+
+
+async def _oauth_finish(
+    provider, server_url: str, code: str, state: str, iss: str | None, transport=None
+) -> dict:
+    """Complete a started authorization: validate state, exchange the code, store tokens."""
+    from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
+
+    ctx = provider.context
+    storage = ctx.storage
+    pending = storage.read_pending()
+    if not pending or not pending.get("code_verifier"):
+        raise _OAuthCommandError(
+            "no_pending_authorization",
+            "No authorization is in progress for this server. Run --oauth-start first.",
+        )
+    if pending.get("expires_at", 0) < time.time():
+        storage.clear_pending()
+        raise _OAuthCommandError(
+            "pending_expired",
+            "The pending authorization expired. Run --oauth-start again.",
+        )
+    if not secrets.compare_digest(state.encode(), str(pending["state"]).encode()):
+        raise _OAuthCommandError(
+            "state_mismatch",
+            "The redirect does not belong to the pending authorization "
+            "(state mismatch). Run --oauth-start again if it is stale.",
+        )
+
+    await provider._initialize()
+    if pending.get("oauth_metadata"):
+        ctx.oauth_metadata = OAuthMetadata.model_validate(pending["oauth_metadata"])
+    if pending.get("protected_resource_metadata"):
+        ctx.protected_resource_metadata = ProtectedResourceMetadata.model_validate(
+            pending["protected_resource_metadata"]
+        )
+    ctx.auth_server_url = pending.get("auth_server_url")
+    ctx.protocol_version = pending.get("protocol_version")
+    if ctx.client_info is None:
+        raise _OAuthCommandError(
+            "no_pending_authorization",
+            "The registered OAuth client for this authorization is gone. "
+            "Run --oauth-start again.",
+            "client.json missing",
+        )
+
+    # RFC 9207: the SDK's own check is bypassed on this path, so repeat it.
+    meta = ctx.oauth_metadata
+    if meta is not None:
+        advertised = getattr(meta, "authorization_response_iss_parameter_supported", None)
+        issuer = str(meta.issuer) if getattr(meta, "issuer", None) else None
+        if (iss and issuer and iss.rstrip("/") != issuer.rstrip("/")) or (
+            advertised and not iss
+        ):
+            raise _OAuthCommandError(
+                "state_mismatch",
+                "The redirect's issuer does not match the authorization server.",
+                f"iss={iss!r} issuer={issuer!r}",
+            )
+
+    try:
+        request = await provider._exchange_token_authorization_code(
+            code, pending["code_verifier"]
+        )
+        async with httpx.AsyncClient(timeout=30, transport=transport) as client:
+            response = await client.send(request)
+        await provider._handle_token_response(response)
+    except Exception as exc:
+        raise _OAuthCommandError(
+            "token_exchange_failed",
+            "The authorization server rejected the code exchange. "
+            "Run --oauth-start again for a fresh code.",
+            f"{type(exc).__name__}: {exc}",
+        ) from exc
+
+    storage.clear_pending()
+    out = _oauth_status(server_url)
+    out["status"] = "authorized"
+    return out
+
+
+def _resolve_oauth_server_url(pre_args) -> str | None:
+    server_url = pre_args.mcp or pre_args.graphql
+    if not server_url and pre_args.spec:
+        if pre_args.spec.startswith("http"):
+            server_url = pre_args.spec
+        else:
+            server_url = pre_args.base_url
+    return server_url
+
+
+def _purge_credentials(server_url: str) -> None:
+    """Delete a server's stored tokens, DCR client registration and pending state.
+
+    Idempotent (missing files are ignored). Shared by ``--auth-logout`` and
+    ``server remove --purge-credentials``; OSErrors propagate so the caller can
+    abort rather than half-remove a server.
+    """
+    storage = FileTokenStorage(server_url)
+    storage.clear_tokens()
+    storage.clear_client_info()
+    storage.clear_pending()
+
+
+def _handle_oauth_commands(pre_args, transport=None) -> bool:
+    """Run ``--auth-status`` / ``--auth-logout`` / ``--oauth-start`` / ``--oauth-finish``
+    if requested.
+
+    Prints one JSON object on stdout and exits with a stable code; returns
+    False (doing nothing) when none of them was asked for.
+    """
+    finish = pre_args.oauth_finish is not None or pre_args.oauth_code is not None
+    wanted = [
+        name
+        for name, on in (
+            ("status", pre_args.auth_status),
+            ("logout", pre_args.auth_logout),
+            ("start", pre_args.oauth_start),
+            ("finish", finish),
+        )
+        if on
+    ]
+    if not wanted:
+        return False
+
+    try:
+        if len(wanted) > 1:
+            raise _OAuthCommandError(
+                "usage",
+                "--auth-status, --auth-logout, --oauth-start and --oauth-finish "
+                "are mutually exclusive.",
+            )
+        if pre_args.mcp_stdio:
+            raise _OAuthCommandError("usage", "OAuth is not supported with --mcp-stdio.")
+        server_url = _resolve_oauth_server_url(pre_args)
+        if not server_url:
+            raise _OAuthCommandError(
+                "usage",
+                "An HTTP server URL is required (--mcp, --graphql, an http --spec, "
+                "or --base-url).",
+            )
+
+        if wanted[0] == "status":
+            out = _oauth_status(server_url)
+            _emit_oauth_json(out)
+            sys.exit(0 if out["authorized"] else _OAUTH_EXIT_CODES["not_authorized"])
+
+        if wanted[0] == "logout":
+            # Idempotent: removing credentials that are not there is still success.
+            _purge_credentials(server_url)
+            _emit_oauth_json(
+                {"ok": True, "status": "logged_out", "server_url": server_url}
+            )
+            sys.exit(0)
+
+        if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
+            raise _OAuthCommandError(
+                "usage", "--oauth-client-id is required with --oauth-client-secret."
+            )
+        client_id = (
+            resolve_secret(pre_args.oauth_client_id) if pre_args.oauth_client_id else None
+        )
+        client_secret = (
+            resolve_secret(pre_args.oauth_client_secret)
+            if pre_args.oauth_client_secret
+            else None
+        )
+        flow = pre_args.oauth_flow
+        if flow == "client_credentials" or (flow == "auto" and client_id and client_secret):
+            raise _OAuthCommandError(
+                "unsupported_flow",
+                "client_credentials has no interactive step. For a confidential client "
+                "with the authorization-code grant, pass --oauth-flow authorization_code.",
+            )
+
+        pending_redirect = None
+        parsed_finish = None
+        if wanted[0] == "finish":
+            text = pre_args.oauth_finish
+            if text == "-":
+                text = sys.stdin.read()
+            parsed_finish = _parse_finish_input(
+                text, pre_args.oauth_code, pre_args.oauth_state
+            )
+            peek = FileTokenStorage(server_url).read_pending()
+            if peek:
+                # Exchange with the redirect_uri the code was issued for.
+                pending_redirect = peek.get("redirect_uri")
+
+        provider = build_oauth_provider(
+            server_url,
+            client_id=client_id,
+            client_secret=client_secret,
+            client_name=pre_args.oauth_client_name,
+            scope=pre_args.oauth_scope,
+            redirect_uri=pending_redirect or pre_args.oauth_redirect_uri,
+            flow="authorization_code",
+            manual_callback=True,  # never bind a listener: nothing waits here
+        )
+        if wanted[0] == "start":
+            out = anyio.run(_oauth_start, provider, server_url, transport)
+        else:
+            code, state, iss = parsed_finish
+            out = anyio.run(
+                _oauth_finish, provider, server_url, code, state, iss, transport
+            )
+        _emit_oauth_json(out)
+        sys.exit(0)
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - mapped to a JSON error + exit code
+        payload, code = _error_payload(exc)
+        _emit_oauth_json(payload)
+        sys.exit(code)
 
 
 # ---------------------------------------------------------------------------
@@ -2808,7 +3402,10 @@ def _load_baked(name: str) -> dict | None:
 def _save_baked_all(data: dict) -> None:
     """Save all baked configs to disk."""
     BAKED_FILE.parent.mkdir(parents=True, exist_ok=True)
-    BAKED_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    # Baked configs can carry OAuth client secrets: owner-only (0600), and
+    # atomic so a concurrent reader never sees a half-written file. Rewriting
+    # also tightens a file an older version left at the default umask.
+    _write_private_file(BAKED_FILE, json.dumps(data, indent=2) + "\n")
 
 
 def _baked_to_argv(config: dict) -> list[str]:
@@ -2866,18 +3463,18 @@ def _handle_bake(argv: list[str]) -> None:
         print("Usage: mcp2cli bake <command> [options]\n")
         print("Commands:")
         print("  create    Save connection settings as a named baked tool")
-        print("  list      List all baked tools")
+        print("  list      List all baked tools (--json for machine-readable output)")
         print("  show      Show config for a baked tool (secrets masked)")
         print("  remove    Delete a baked tool")
         print("  update    Update settings on an existing baked tool")
-        print("  install   Create a ~/.local/bin wrapper script")
+        print("  install   Create a wrapper script (--dir / $MCP2CLI_BIN_DIR, default ~/.local/bin)")
         print("\nRun 'mcp2cli bake <command> --help' for command-specific help.")
         sys.exit(0 if argv else 1)
     sub = argv[0]
     rest = argv[1:]
     dispatch = {
         "create": _bake_create,
-        "list": lambda _: _bake_list(),
+        "list": _bake_list,
         "show": _bake_show,
         "remove": _bake_remove,
         "update": _bake_update,
@@ -2888,6 +3485,35 @@ def _handle_bake(argv: list[str]) -> None:
         print(f"Unknown bake subcommand: {sub}", file=sys.stderr)
         sys.exit(1)
     handler(rest)
+
+
+def _baked_config_template(source_type: str, source: str) -> dict:
+    """A baked-config record with every field at its default.
+
+    Shared by ``bake create`` and ``server add`` so both write the same
+    schema; each caller overrides only the fields it exposes.
+    """
+    return {
+        "source_type": source_type,
+        "source": source,
+        "base_url": None,
+        "auth_headers": [],
+        "env_vars": {},
+        "cache_ttl": DEFAULT_CACHE_TTL,
+        "transport": "auto",
+        "oauth": False,
+        "oauth_client_id": None,
+        "oauth_client_secret": None,
+        "oauth_client_name": "mcp2cli",
+        "oauth_scope": None,
+        "oauth_redirect_uri": None,
+        "oauth_flow": "auto",
+        "oauth_manual_callback": False,
+        "include": [],
+        "exclude": [],
+        "methods": [],
+        "description": "",
+    }
 
 
 def _bake_create(argv: list[str]) -> None:
@@ -2960,35 +3586,57 @@ def _bake_create(argv: list[str]) -> None:
     auth_headers = [list(t) for t in _parse_kv_list(args.auth_header, ":", "auth header")]
     env_vars = dict(_parse_kv_list(args.env, "=", "env"))
 
-    config = {
-        "source_type": source_type,
-        "source": source,
-        "base_url": args.base_url,
-        "auth_headers": auth_headers,
-        "env_vars": env_vars,
-        "cache_ttl": args.cache_ttl,
-        "transport": args.transport,
-        "oauth": args.oauth,
-        "oauth_client_id": args.oauth_client_id,
-        "oauth_client_secret": args.oauth_client_secret,
-        "oauth_client_name": args.oauth_client_name,
-        "oauth_scope": args.oauth_scope,
-        "oauth_redirect_uri": args.oauth_redirect_uri,
-        "oauth_flow": args.oauth_flow,
-        "oauth_manual_callback": args.oauth_manual_callback,
-        "include": [x.strip() for x in args.include.split(",") if x.strip()],
-        "exclude": [x.strip() for x in args.exclude.split(",") if x.strip()],
-        "methods": [x.strip().upper() for x in args.methods.split(",") if x.strip()],
-        "description": args.description,
-    }
+    config = _baked_config_template(source_type, source)
+    config.update(
+        base_url=args.base_url,
+        auth_headers=auth_headers,
+        env_vars=env_vars,
+        cache_ttl=args.cache_ttl,
+        transport=args.transport,
+        oauth=args.oauth,
+        oauth_client_id=args.oauth_client_id,
+        oauth_client_secret=args.oauth_client_secret,
+        oauth_client_name=args.oauth_client_name,
+        oauth_scope=args.oauth_scope,
+        oauth_redirect_uri=args.oauth_redirect_uri,
+        oauth_flow=args.oauth_flow,
+        oauth_manual_callback=args.oauth_manual_callback,
+        include=[x.strip() for x in args.include.split(",") if x.strip()],
+        exclude=[x.strip() for x in args.exclude.split(",") if x.strip()],
+        methods=[x.strip().upper() for x in args.methods.split(",") if x.strip()],
+        description=args.description,
+    )
 
     all_configs[args.name] = config
     _save_baked_all(all_configs)
     print(f"Baked tool '{args.name}' created.")
 
 
-def _bake_list() -> None:
+def _bake_list(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="mcp2cli bake list")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help='Machine-readable output: {"ok": true, "tools": [...]}',
+    )
+    args = p.parse_args(argv or [])
     configs = _load_baked_all()
+    if args.json:
+        tools = []
+        for name, cfg in sorted(configs.items()):
+            tool = {
+                "name": name,
+                "source_type": cfg.get("source_type"),
+                "source": cfg.get("source"),
+                "transport": cfg.get("transport", "auto"),
+                "oauth": bool(cfg.get("oauth")),
+            }
+            for key in ("description", "wrapper_path"):
+                if cfg.get(key):
+                    tool[key] = cfg[key]
+            tools.append(tool)
+        print(json.dumps({"ok": True, "tools": tools}, ensure_ascii=False))
+        return
     if not configs:
         print("No baked tools.")
         return
@@ -3057,6 +3705,34 @@ def _wrapper_is_ours(path: Path) -> bool:
         return False
 
 
+def _try_remove_wrapper(name: str, cfg: dict) -> tuple[str, Path | None, str | None]:
+    """Best-effort removal of a baked tool's wrapper.
+
+    Returns ``(status, path, detail)`` where *status* is one of ``removed``,
+    ``absent``, ``left_foreign``, ``left_relative`` or ``left_error``. It never
+    prints and never raises, so callers can decide how to report the outcome
+    (``bake remove`` prints notes; ``server remove`` folds it into JSON).
+    """
+    recorded = cfg.get("wrapper_path")
+    if recorded:
+        wrapper = Path(recorded)
+        if not wrapper.is_absolute():
+            # Recorded by a version that stored --dir verbatim: interpreting it
+            # against the current directory would point at a different file.
+            return "left_relative", None, recorded
+    else:
+        wrapper = Path.home() / ".local" / "bin" / name
+    if not wrapper.exists() and not wrapper.is_symlink():
+        return "absent", wrapper, None
+    if not _wrapper_is_ours(wrapper):
+        return "left_foreign", wrapper, None
+    try:
+        wrapper.unlink()
+    except OSError as exc:
+        return "left_error", wrapper, str(exc)
+    return "removed", wrapper, None
+
+
 def _remove_installed_wrapper(name: str, cfg: dict) -> None:
     """Delete the wrapper for *name*, but only if mcp2cli installed it.
 
@@ -3066,35 +3742,23 @@ def _remove_installed_wrapper(name: str, cfg: dict) -> None:
     unrelated executable that merely shares the baked tool's name is far worse
     than leaving a stale wrapper behind.
     """
-    recorded = cfg.get("wrapper_path")
-    if recorded:
-        wrapper = Path(recorded)
-        if not wrapper.is_absolute():
-            # Recorded by a version that stored --dir verbatim: interpreting it
-            # against the current directory would point at a different file.
-            print(
-                f"Note: left the wrapper for '{name}' in place -- its recorded "
-                f"location {recorded!r} is relative to an unknown directory.",
-                file=sys.stderr,
-            )
-            return
-    else:
-        wrapper = Path.home() / ".local" / "bin" / name
-    if not wrapper.exists() and not wrapper.is_symlink():
-        return
-    if not _wrapper_is_ours(wrapper):
+    status, wrapper, detail = _try_remove_wrapper(name, cfg)
+    if status == "removed":
+        print(f"Removed installed wrapper: {wrapper}")
+    elif status == "left_relative":
+        print(
+            f"Note: left the wrapper for '{name}' in place -- its recorded "
+            f"location {detail!r} is relative to an unknown directory.",
+            file=sys.stderr,
+        )
+    elif status == "left_foreign":
         print(
             f"Note: left {wrapper} in place -- it was not installed by "
             f"mcp2cli bake install.",
             file=sys.stderr,
         )
-        return
-    try:
-        wrapper.unlink()
-    except OSError as exc:
-        print(f"Warning: could not remove {wrapper}: {exc}", file=sys.stderr)
-        return
-    print(f"Removed installed wrapper: {wrapper}")
+    elif status == "left_error":
+        print(f"Warning: could not remove {wrapper}: {detail}", file=sys.stderr)
 
 
 def _bake_remove(argv: list[str]) -> None:
@@ -3146,41 +3810,422 @@ def _bake_update(argv: list[str]) -> None:
     print(f"Baked tool '{args.name}' updated.")
 
 
+def _install_wrapper(
+    baked_name: str, *, dir_arg: str | None = None, force: bool = False
+) -> Path:
+    """Write the wrapper script for a baked tool and record where it landed.
+
+    Shared by ``bake install`` and ``server add``. Raises
+    ``_OAuthCommandError('install_failed', ...)`` instead of printing when the
+    destination is a foreign file, and lets filesystem errors (``OSError``)
+    propagate, so each caller can report in its own style.
+    """
+    dir_arg = dir_arg or os.environ.get("MCP2CLI_BIN_DIR")
+    bin_dir = Path(dir_arg).expanduser() if dir_arg else Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    # Anchor the destination absolutely: a relative --dir like ./scripts means
+    # nothing to a later removal run from a different directory. Only the
+    # directory is resolved -- keeping the final component as-is means a
+    # symlink named after the tool is unlinked itself rather than removal
+    # following it into whatever unrelated file it points at.
+    bin_dir = bin_dir.resolve()
+    wrapper = bin_dir / baked_name
+    # Never clobber (or write through a symlink onto) a file we did not make:
+    # `bake remove` already refuses to delete such files, install should be
+    # symmetric about creating over them.
+    if (wrapper.exists() or wrapper.is_symlink()) and not _wrapper_is_ours(wrapper):
+        if not force:
+            raise _OAuthCommandError(
+                "install_failed",
+                f"{wrapper} already exists and was not installed by "
+                f"mcp2cli bake install; refusing to overwrite it "
+                f"(use --force to replace).",
+            )
+        wrapper.unlink()
+    # Resolve mcp2cli path
+    mcp2cli_bin = shutil.which("mcp2cli") or "mcp2cli"
+    wrapper.write_text(
+        f"#!/bin/sh\n{_WRAPPER_MARKER}\n"
+        f"exec {shlex.quote(mcp2cli_bin)} @{baked_name} \"$@\"\n"
+    )
+    wrapper.chmod(0o755)
+    # Remember where it landed so removal can find it again, including when
+    # --dir put it somewhere other than ~/.local/bin.
+    all_configs = _load_baked_all()
+    if baked_name in all_configs:
+        all_configs[baked_name]["wrapper_path"] = str(wrapper)
+        _save_baked_all(all_configs)
+    return wrapper
+
+
 def _bake_install(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="mcp2cli bake install")
     p.add_argument("name")
-    p.add_argument("--dir", default=None, help="Directory to install wrapper into (default: ~/.local/bin)")
+    p.add_argument(
+        "--dir",
+        default=None,
+        help="Directory to install wrapper into (default: $MCP2CLI_BIN_DIR, "
+             "else ~/.local/bin)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing file at the destination that mcp2cli did not install",
+    )
     args = p.parse_args(argv)
     cfg = _load_baked(args.name)
     if cfg is None:
         print(f"Error: no baked tool named '{args.name}'", file=sys.stderr)
         sys.exit(1)
-    bin_dir = Path(args.dir).expanduser() if args.dir else Path.home() / ".local" / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    # Anchor the destination absolutely: a relative --dir like ./scripts means
-    # nothing to a later `bake remove` run from a different directory. Only the
-    # directory is resolved -- keeping the final component as-is means a
-    # symlink named after the tool is unlinked itself rather than removal
-    # following it into whatever unrelated file it points at.
-    bin_dir = bin_dir.resolve()
-    wrapper = bin_dir / args.name
-    # Resolve mcp2cli path
-    mcp2cli_bin = shutil.which("mcp2cli") or "mcp2cli"
-    wrapper.write_text(
-        f"#!/bin/sh\n{_WRAPPER_MARKER}\n"
-        f"exec {shlex.quote(mcp2cli_bin)} @{args.name} \"$@\"\n"
-    )
-    wrapper.chmod(0o755)
-    # Remember where it landed so `bake remove` can find it again, including
-    # when --dir put it somewhere other than ~/.local/bin.
-    all_configs = _load_baked_all()
-    if args.name in all_configs:
-        all_configs[args.name]["wrapper_path"] = str(wrapper)
-        _save_baked_all(all_configs)
+    try:
+        wrapper = _install_wrapper(args.name, dir_arg=args.dir, force=args.force)
+    except _OAuthCommandError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        sys.exit(1)
     print(f"Installed wrapper: {wrapper}")
     default_dir = Path.home() / ".local" / "bin"
-    if args.dir is None and str(default_dir) not in os.environ.get("PATH", ""):
+    if (
+        args.dir is None
+        and os.environ.get("MCP2CLI_BIN_DIR") is None
+        and str(default_dir) not in os.environ.get("PATH", "")
+    ):
         print(f"  Note: {default_dir} may not be in your PATH")
+
+
+# ---------------------------------------------------------------------------
+# `server` verb group — registration, listing, authorization, removal
+# ---------------------------------------------------------------------------
+#
+# These four verbs are the CLI-face counterpart of freeman's `fm mcp`: they
+# wrap the baked-tool machinery under a single namespace so a caller (e.g. a
+# thin passthrough shell) never has to compose `bake create` + `bake install`
+# + the `--oauth-*` flags itself. Nothing here reaches into the protocol or
+# OAuth engines; every step delegates to the same functions the standalone
+# flags use.
+#
+# The group is deliberately named `server` (over, say, `mcp` or `registry`):
+# the verbs add/list/auth/remove all operate on one object -- a registered MCP
+# server (its baked config, its credentials, its wrapper). The name is only
+# intercepted as the *first* argv token, exactly like `bake`, so a tool that
+# happens to be called `server` is still reachable as `mcp2cli --mcp URL server`.
+#
+# Registered entries are stored as ordinary baked tools named
+# ``$MCP2CLI_NAME_PREFIX + <name>`` (prefix default ``mcp-``), so `@<baked>`
+# invocation, `bake show`, wrapper handling and the OAuth cache all keep
+# working unchanged.
+
+
+class _StructuredArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors surface as structured JSON.
+
+    The group emits one JSON object on stdout and keeps stderr empty on
+    success; argparse's default ``error()`` (usage prose + exit 2) would break
+    that contract, so it raises a ``_OAuthCommandError`` the dispatcher maps to
+    ``{"ok": false, "error": {"code": "usage", ...}}`` / exit 2 instead.
+    ``--help`` still prints to stdout and exits 0.
+    """
+
+    def error(self, message: str):  # noqa: D401 - argparse hook
+        raise _OAuthCommandError("usage", message)
+
+
+def _name_prefix() -> str:
+    """The naming prefix for server entries (``MCP2CLI_NAME_PREFIX``, default ``mcp-``)."""
+    return os.environ.get("MCP2CLI_NAME_PREFIX", "mcp-")
+
+
+def _server_help() -> None:
+    print("Usage: mcp2cli server <command> [options]\n")
+    print("Commands:")
+    print("  add     Register a server (baked config + wrapper) in one step")
+    print("  list    List registered servers with credential state (--json)")
+    print("  auth    Authorize a registered server (start / --redirect / --status)")
+    print("  remove  Unregister a server (--purge-credentials to forget tokens)")
+    print("\nRegistered names are stored as '<prefix><name>', where the prefix")
+    print("comes from $MCP2CLI_NAME_PREFIX (default: mcp-).")
+    print("Run 'mcp2cli server <command> --help' for command-specific help.")
+
+
+def _server_add(rest: list[str]) -> dict:
+    """Register a server: write its baked config, then install its wrapper."""
+    p = _StructuredArgumentParser(prog="mcp2cli server add")
+    p.add_argument("name", help="Display name (goes after the prefix)")
+    p.add_argument("--url", required=True, help="MCP server URL (HTTP/SSE)")
+    p.add_argument("--oauth", action="store_true", help="Enable OAuth for this server")
+    p.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="NAME:VALUE",
+        help="Extra HTTP header (repeatable); value supports env:/file: prefixes",
+    )
+    p.add_argument(
+        "--oauth-client-name",
+        default="mcp2cli",
+        help="Client name for OAuth Dynamic Client Registration (default: mcp2cli)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing entry (keeps stored credentials)",
+    )
+    args = p.parse_args(rest)
+
+    if not _BAKE_NAME_RE.match(args.name):
+        raise _OAuthCommandError(
+            "usage", f"invalid name {args.name!r} — must match [a-z][a-z0-9-]*"
+        )
+
+    prefix = _name_prefix()
+    baked = prefix + args.name
+    all_configs = _load_baked_all()
+    existing = all_configs.get(baked)
+    if existing is not None and not args.force:
+        raise _OAuthCommandError(
+            "server_exists",
+            f"'{args.name}' already exists. Use --force to overwrite.",
+        )
+
+    config = _baked_config_template("mcp", args.url)
+    config.update(
+        oauth=args.oauth,
+        oauth_client_name=args.oauth_client_name,
+        auth_headers=[list(t) for t in _parse_kv_list(args.header, ":", "header")],
+    )
+    if existing is not None:
+        # --force rewrites the connection settings but keeps the credentials of
+        # a same-URL entry: the client registration (and its baked id/secret)
+        # lives on so a re-add does not force a fresh DCR + login. The tokens
+        # themselves are keyed by URL in the OAuth cache and are untouched.
+        for field in ("oauth_client_id", "oauth_client_secret"):
+            if existing.get(field):
+                config[field] = existing[field]
+
+    all_configs[baked] = config
+    _save_baked_all(all_configs)
+
+    # The config is on disk before the wrapper is attempted: if installing
+    # fails, the entry exists and only the wrapper is missing, so the fix is a
+    # plain retry with --force rather than a re-registration.
+    try:
+        wrapper = _install_wrapper(baked, force=args.force)
+    except _OAuthCommandError as exc:
+        detail = exc.message
+    except OSError as exc:
+        detail = str(exc)
+    else:
+        return {
+            "ok": True,
+            "name": args.name,
+            "baked_name": baked,
+            "source": args.url,
+            "oauth": args.oauth,
+            "wrapper_path": str(wrapper),
+        }
+    raise _OAuthCommandError(
+        "install_failed",
+        f"'{args.name}' was registered but installing the wrapper failed: "
+        f"{detail} Re-run with --force to retry.",
+    )
+
+
+def _server_list(rest: list[str]) -> dict | None:
+    """List registered servers, each with its credential state."""
+    p = _StructuredArgumentParser(prog="mcp2cli server list")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help='Machine-readable output: {"ok": true, "servers": [...]}',
+    )
+    args = p.parse_args(rest)
+
+    prefix = _name_prefix()
+    configs = _load_baked_all()
+    servers = []
+    for baked in sorted(configs):
+        if not baked.startswith(prefix):
+            continue
+        cfg = configs[baked]
+        source = cfg.get("source")
+        oauth = bool(cfg.get("oauth"))
+        authorized = False
+        status = None
+        if oauth and isinstance(source, str) and source.startswith(("http://", "https://")):
+            try:
+                state = _oauth_status(source)
+            except Exception:  # noqa: BLE001 - listing must not fail on one bad entry
+                state = None
+            if state is not None:
+                authorized = bool(state["authorized"])
+                status = state["status"]
+        entry = {
+            "name": baked[len(prefix):],
+            "source_type": cfg.get("source_type"),
+            "source": source,
+            "oauth": oauth,
+            "authorized": authorized,
+            "wrapper_path": cfg.get("wrapper_path"),
+        }
+        if status is not None:
+            entry["status"] = status
+        servers.append(entry)
+
+    if args.json:
+        return {"ok": True, "servers": servers}
+
+    if not servers:
+        print("No registered servers.")
+        return None
+    print(f"{'Name':<20} {'OAuth':<6} {'Authorized':<11} {'Source':<40}")
+    print("-" * 90)
+    for entry in servers:
+        src = entry["source"] or "?"
+        if len(src) > 38:
+            src = src[:35] + "..."
+        print(
+            f"{entry['name']:<20} {str(entry['oauth']):<6} "
+            f"{str(entry['authorized']):<11} {src:<40}"
+        )
+    return None
+
+
+def _server_auth(rest: list[str]) -> None:
+    """Authorize a registered server (start / finish / status)."""
+    p = _StructuredArgumentParser(prog="mcp2cli server auth")
+    p.add_argument("name")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--redirect",
+        default=None,
+        metavar="URL",
+        help="Complete a started authorization with the URL the browser landed on "
+        "(or '-' to read it from stdin)",
+    )
+    group.add_argument(
+        "--status",
+        action="store_true",
+        help="Print machine-readable credential state (exit 0 if authorized, 10 if not)",
+    )
+    args = p.parse_args(rest)
+
+    baked = _name_prefix() + args.name
+    cfg = _load_baked(baked)
+    if cfg is None:
+        raise _OAuthCommandError("no_such_server", f"'{args.name}' is not registered.")
+    source = cfg.get("source")
+    if not (isinstance(source, str) and source.startswith(("http://", "https://"))):
+        raise _OAuthCommandError(
+            "usage", f"'{args.name}' has a non-HTTP source; OAuth is not supported."
+        )
+
+    # Reuse the exact split-OAuth engine path (discovery, DCR, PKCE, state
+    # check, token exchange) by handing it a namespace shaped like the global
+    # flags. `--oauth-start` is the default, mirroring `server auth <name>`.
+    pre_args = argparse.Namespace(
+        mcp=source,
+        graphql=None,
+        spec=None,
+        base_url=cfg.get("base_url"),
+        mcp_stdio=None,
+        oauth_start=args.redirect is None and not args.status,
+        oauth_finish=args.redirect,
+        oauth_code=None,
+        oauth_state=None,
+        auth_status=args.status,
+        auth_logout=False,
+        oauth_flow=cfg.get("oauth_flow", "auto"),
+        oauth_client_name=cfg.get("oauth_client_name", "mcp2cli"),
+        oauth_scope=cfg.get("oauth_scope"),
+        oauth_client_id=cfg.get("oauth_client_id"),
+        oauth_client_secret=cfg.get("oauth_client_secret"),
+        oauth_redirect_uri=cfg.get("oauth_redirect_uri"),
+    )
+    _handle_oauth_commands(pre_args)
+
+
+def _server_remove(rest: list[str]) -> dict:
+    """Unregister a server, optionally purging its stored credentials first."""
+    p = _StructuredArgumentParser(prog="mcp2cli server remove")
+    p.add_argument("name")
+    p.add_argument(
+        "--purge-credentials",
+        action="store_true",
+        help="Delete stored OAuth tokens/client registration before removing "
+        "(a failed purge aborts and leaves everything in place)",
+    )
+    args = p.parse_args(rest)
+
+    baked = _name_prefix() + args.name
+    all_configs = _load_baked_all()
+    if baked not in all_configs:
+        raise _OAuthCommandError("no_such_server", f"'{args.name}' is not registered.")
+    cfg = all_configs[baked]
+
+    purged = False
+    if args.purge_credentials:
+        source = cfg.get("source")
+        if isinstance(source, str) and source.startswith(("http://", "https://")):
+            try:
+                _purge_credentials(source)
+            except OSError as exc:
+                raise _OAuthCommandError(
+                    "logout_failed",
+                    f"could not remove stored credentials for '{args.name}': {exc}. "
+                    f"Nothing was changed.",
+                )
+            purged = True
+
+    del all_configs[baked]
+    _save_baked_all(all_configs)
+    wrapper_status, _wrapper, _detail = _try_remove_wrapper(baked, cfg)
+    return {
+        "ok": True,
+        "name": args.name,
+        "baked_name": baked,
+        "credentials_purged": purged,
+        "wrapper": wrapper_status,
+    }
+
+
+_SERVER_VERBS = {
+    "add": _server_add,
+    "list": _server_list,
+    "auth": _server_auth,
+    "remove": _server_remove,
+}
+
+
+def _handle_server(argv: list[str]) -> None:
+    """Dispatch the `server` verb group, mapping failures to structured JSON."""
+    if not argv or argv[0] in ("-h", "--help"):
+        _server_help()
+        sys.exit(0 if argv else 1)
+    sub, rest = argv[0], argv[1:]
+    handler = _SERVER_VERBS.get(sub)
+    if handler is None:
+        _emit_structured(
+            {
+                "ok": False,
+                "error": {
+                    "code": "usage",
+                    "message": f"Unknown server subcommand: {sub}",
+                },
+            }
+        )
+        sys.exit(2)
+    try:
+        payload = handler(rest)
+    except SystemExit:
+        # `server auth` delegates to the OAuth command path, which prints its
+        # own JSON and exits; `--help` on a verb does the same via argparse.
+        raise
+    except BaseException as exc:  # noqa: BLE001 - mapped to a JSON error + exit code
+        error_payload, code = _error_payload(exc)
+        _emit_structured(error_payload)
+        sys.exit(code)
+    if payload is not None:
+        _emit_structured(payload)
+    sys.exit(0)
 
 
 # ---------------------------------------------------------------------------
@@ -3676,6 +4721,41 @@ def _exc_leaves(exc: BaseException) -> list[BaseException]:
     return [leaf for child in nested for leaf in _exc_leaves(child)]
 
 
+def _is_http_405(exc: BaseException) -> bool:
+    """True when any leaf of *exc* is an HTTP 405 (Method Not Allowed)."""
+    for leaf in _exc_leaves(exc):
+        response = getattr(leaf, "response", None)
+        if getattr(response, "status_code", None) == 405:
+            return True
+        if isinstance(leaf, Exception) and leaf is not exc and _is_http_405(leaf):
+            return True
+        for chained in (leaf.__cause__, leaf.__context__):
+            if chained is not None and chained is not leaf and _is_http_405(chained):
+                return True
+    return False
+
+
+async def _run_auto_transport(via_streamable, via_sse):
+    """``--transport auto``: streamable-http (POST) first, legacy SSE (GET) second.
+
+    Endpoints such as Figma's answer a GET on the MCP URL with 405 Method Not
+    Allowed -- they only speak POST. If the streamable attempt failed for a
+    real reason (401, a server error...) and the SSE fallback then trips over
+    that 405, the 405 is noise: surfacing it would bury the actual failure and
+    the hint that goes with it (e.g. "pass --oauth"). So when the fallback is
+    refused with 405, report the streamable error instead.
+    """
+    try:
+        return await via_streamable()
+    except Exception as streamable_exc:
+        try:
+            return await via_sse()
+        except Exception as sse_exc:
+            if _is_http_405(sse_exc) and not _is_http_405(streamable_exc):
+                raise streamable_exc from sse_exc
+            raise
+
+
 def _exc_message(exc: BaseException) -> str:
     """Flatten an exception group into one terminal-safe line."""
     parts = []
@@ -3914,10 +4994,7 @@ def run_mcp_http(
         elif transport == "streamable":
             return await _with_streamable()
         else:  # auto
-            try:
-                return await _with_streamable()
-            except Exception:
-                return await _with_sse()
+            return await _run_auto_transport(_with_streamable, _with_sse)
 
     rc = _run_mcp_clean(_run, url)
     if rc:
@@ -4925,10 +6002,7 @@ def _run_session_daemon(config_json: str):
             elif transport == "streamable":
                 await _via_streamable()
             else:
-                try:
-                    await _via_streamable()
-                except Exception:
-                    await _via_sse()
+                await _run_auto_transport(_via_streamable, _via_sse)
 
     anyio.run(_quiet_windows_resets(_daemon))
 
@@ -5247,10 +6321,7 @@ def _fetch_mcp_tools(
             elif transport == "streamable":
                 await _via_streamable()
             else:  # auto
-                try:
-                    await _via_streamable()
-                except Exception:
-                    await _via_sse()
+                await _run_auto_transport(_via_streamable, _via_sse)
 
     _run_mcp_clean(_run, source)
     return tools_result
@@ -5311,6 +6382,9 @@ def main():
         if first == "bake":
             _handle_bake(sys.argv[2:])
             return
+        if first == "server":
+            _handle_server(sys.argv[2:])
+            return
         if first.startswith("@"):
             _run_baked(first[1:], sys.argv[2:])
             return
@@ -5326,9 +6400,12 @@ def _build_main_parser() -> argparse.ArgumentParser:
             "subcommands:\n"
             "  bake                Manage baked tool configurations\n"
             "                      (create, list, show, remove, update, install)\n"
+            "  server              Register/list/authorize/remove servers\n"
+            "                      (add, list, auth, remove)\n"
             "  @<name>             Run a previously baked tool\n"
             "\n"
-            "Run 'mcp2cli bake --help' for bake subcommand details."
+            "Run 'mcp2cli bake --help' for bake subcommand details.\n"
+            "Run 'mcp2cli server --help' for the server verb group."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -5520,6 +6597,54 @@ def _build_main_parser() -> argparse.ArgumentParser:
              "the redirect URL back from stdin. For hosts with no reachable browser, "
              "e.g. a VPS over SSH.",
     )
+    pre.add_argument(
+        "--oauth-start",
+        action="store_true",
+        help="Begin an authorization without blocking: print one JSON object with "
+             "the authorization URL and save the PKCE verifier/state to disk "
+             "(0600; MCP2CLI_OAUTH_STATE_DIR overrides the location). Complete it "
+             "later with --oauth-finish.",
+    )
+    pre.add_argument(
+        "--oauth-finish",
+        default=None,
+        metavar="REDIRECT_URL",
+        help="Complete an authorization begun with --oauth-start: pass the URL the "
+             "browser was redirected to (or its query string; '-' reads stdin). "
+             "Exchanges the code for tokens and clears the saved state.",
+    )
+    pre.add_argument(
+        "--oauth-code",
+        default=None,
+        metavar="CODE",
+        help="With --oauth-state: finish an authorization from a raw code instead "
+             "of a redirect URL.",
+    )
+    pre.add_argument(
+        "--oauth-state",
+        default=None,
+        metavar="STATE",
+        help="State value that goes with --oauth-code.",
+    )
+    pre.add_argument(
+        "--auth-status",
+        action="store_true",
+        help="Print machine-readable credential state for the server as JSON "
+             "(exit 0 if authorized, 10 if not). Never prints secrets.",
+    )
+    pre.add_argument(
+        "--auth-logout",
+        action="store_true",
+        help="Delete the server's stored OAuth tokens, client registration and "
+             "pending authorization, then print "
+             '{"ok": true, "status": "logged_out", ...} (exit 0, idempotent).',
+    )
+    pre.add_argument(
+        "--oauth-json",
+        action="store_true",
+        help="With the blocking --oauth flows, emit the authorization URL as a JSON "
+             'line {"event": "authorization_url", ...} on stderr instead of prose.',
+    )
     # Resource flags
     pre.add_argument(
         "--list-resources", action="store_true", help="List available resources"
@@ -5613,12 +6738,7 @@ def _setup_oauth(pre_args):
         )
         sys.exit(1)
     # Determine OAuth server URL for discovery
-    server_url = pre_args.mcp or pre_args.graphql
-    if not server_url and pre_args.spec:
-        if pre_args.spec.startswith("http"):
-            server_url = pre_args.spec
-        else:
-            server_url = pre_args.base_url
+    server_url = _resolve_oauth_server_url(pre_args)
     if not server_url:
         print(
             "Error: OAuth requires an HTTP URL (use --base-url with local spec files)",
@@ -5650,6 +6770,7 @@ def _setup_oauth(pre_args):
         redirect_uri=pre_args.oauth_redirect_uri,
         flow=flow,
         manual_callback=getattr(pre_args, "oauth_manual_callback", False),
+        json_events=getattr(pre_args, "oauth_json", False),
     )
 
 
@@ -6037,6 +7158,8 @@ def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
             file=sys.stderr,
         )
         sys.exit(1)
+    if _handle_oauth_commands(pre_args):
+        return
     oauth_provider = _setup_oauth(pre_args)
 
     if _handle_session_operations(
