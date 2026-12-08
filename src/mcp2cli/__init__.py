@@ -1756,9 +1756,19 @@ _OAUTH_EXIT_CODES = {
     "authorization_failed": 19,
 }
 
+# Exit codes for the `server` verb group (freeman patch). Kept apart from the
+# OAuth table so each family of commands stays documented on its own, but the
+# lookup below sees one merged map.
+_SERVER_EXIT_CODES = {
+    "no_such_server": 20,
+    "server_exists": 21,
+    "install_failed": 22,
+    "logout_failed": 23,
+}
+
 
 class _OAuthCommandError(Exception):
-    """A split-OAuth failure: ``message`` is for the user, ``detail`` for debugging."""
+    """A CLI command failure: ``message`` is for the user, ``detail`` for debugging."""
 
     def __init__(self, code: str, message: str, detail: str | None = None):
         super().__init__(message)
@@ -1768,7 +1778,7 @@ class _OAuthCommandError(Exception):
 
     @property
     def exit_code(self) -> int:
-        return _OAUTH_EXIT_CODES.get(self.code, 1)
+        return _OAUTH_EXIT_CODES.get(self.code) or _SERVER_EXIT_CODES.get(self.code, 1)
 
 
 class _AuthorizationPending(Exception):
@@ -1776,6 +1786,11 @@ class _AuthorizationPending(Exception):
 
 
 def _emit_oauth_json(obj: dict) -> None:
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def _emit_structured(obj: dict) -> None:
+    """One compact JSON object on stdout — the contract shared by CLI verbs."""
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
@@ -2126,6 +2141,19 @@ def _resolve_oauth_server_url(pre_args) -> str | None:
     return server_url
 
 
+def _purge_credentials(server_url: str) -> None:
+    """Delete a server's stored tokens, DCR client registration and pending state.
+
+    Idempotent (missing files are ignored). Shared by ``--auth-logout`` and
+    ``server remove --purge-credentials``; OSErrors propagate so the caller can
+    abort rather than half-remove a server.
+    """
+    storage = FileTokenStorage(server_url)
+    storage.clear_tokens()
+    storage.clear_client_info()
+    storage.clear_pending()
+
+
 def _handle_oauth_commands(pre_args, transport=None) -> bool:
     """Run ``--auth-status`` / ``--auth-logout`` / ``--oauth-start`` / ``--oauth-finish``
     if requested.
@@ -2171,10 +2199,7 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
 
         if wanted[0] == "logout":
             # Idempotent: removing credentials that are not there is still success.
-            storage = FileTokenStorage(server_url)
-            storage.clear_tokens()
-            storage.clear_client_info()
-            storage.clear_pending()
+            _purge_credentials(server_url)
             _emit_oauth_json(
                 {"ok": True, "status": "logged_out", "server_url": server_url}
             )
@@ -3462,6 +3487,35 @@ def _handle_bake(argv: list[str]) -> None:
     handler(rest)
 
 
+def _baked_config_template(source_type: str, source: str) -> dict:
+    """A baked-config record with every field at its default.
+
+    Shared by ``bake create`` and ``server add`` so both write the same
+    schema; each caller overrides only the fields it exposes.
+    """
+    return {
+        "source_type": source_type,
+        "source": source,
+        "base_url": None,
+        "auth_headers": [],
+        "env_vars": {},
+        "cache_ttl": DEFAULT_CACHE_TTL,
+        "transport": "auto",
+        "oauth": False,
+        "oauth_client_id": None,
+        "oauth_client_secret": None,
+        "oauth_client_name": "mcp2cli",
+        "oauth_scope": None,
+        "oauth_redirect_uri": None,
+        "oauth_flow": "auto",
+        "oauth_manual_callback": False,
+        "include": [],
+        "exclude": [],
+        "methods": [],
+        "description": "",
+    }
+
+
 def _bake_create(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="mcp2cli bake create")
     p.add_argument("name", help="Name for the baked tool")
@@ -3532,27 +3586,26 @@ def _bake_create(argv: list[str]) -> None:
     auth_headers = [list(t) for t in _parse_kv_list(args.auth_header, ":", "auth header")]
     env_vars = dict(_parse_kv_list(args.env, "=", "env"))
 
-    config = {
-        "source_type": source_type,
-        "source": source,
-        "base_url": args.base_url,
-        "auth_headers": auth_headers,
-        "env_vars": env_vars,
-        "cache_ttl": args.cache_ttl,
-        "transport": args.transport,
-        "oauth": args.oauth,
-        "oauth_client_id": args.oauth_client_id,
-        "oauth_client_secret": args.oauth_client_secret,
-        "oauth_client_name": args.oauth_client_name,
-        "oauth_scope": args.oauth_scope,
-        "oauth_redirect_uri": args.oauth_redirect_uri,
-        "oauth_flow": args.oauth_flow,
-        "oauth_manual_callback": args.oauth_manual_callback,
-        "include": [x.strip() for x in args.include.split(",") if x.strip()],
-        "exclude": [x.strip() for x in args.exclude.split(",") if x.strip()],
-        "methods": [x.strip().upper() for x in args.methods.split(",") if x.strip()],
-        "description": args.description,
-    }
+    config = _baked_config_template(source_type, source)
+    config.update(
+        base_url=args.base_url,
+        auth_headers=auth_headers,
+        env_vars=env_vars,
+        cache_ttl=args.cache_ttl,
+        transport=args.transport,
+        oauth=args.oauth,
+        oauth_client_id=args.oauth_client_id,
+        oauth_client_secret=args.oauth_client_secret,
+        oauth_client_name=args.oauth_client_name,
+        oauth_scope=args.oauth_scope,
+        oauth_redirect_uri=args.oauth_redirect_uri,
+        oauth_flow=args.oauth_flow,
+        oauth_manual_callback=args.oauth_manual_callback,
+        include=[x.strip() for x in args.include.split(",") if x.strip()],
+        exclude=[x.strip() for x in args.exclude.split(",") if x.strip()],
+        methods=[x.strip().upper() for x in args.methods.split(",") if x.strip()],
+        description=args.description,
+    )
 
     all_configs[args.name] = config
     _save_baked_all(all_configs)
@@ -3652,6 +3705,34 @@ def _wrapper_is_ours(path: Path) -> bool:
         return False
 
 
+def _try_remove_wrapper(name: str, cfg: dict) -> tuple[str, Path | None, str | None]:
+    """Best-effort removal of a baked tool's wrapper.
+
+    Returns ``(status, path, detail)`` where *status* is one of ``removed``,
+    ``absent``, ``left_foreign``, ``left_relative`` or ``left_error``. It never
+    prints and never raises, so callers can decide how to report the outcome
+    (``bake remove`` prints notes; ``server remove`` folds it into JSON).
+    """
+    recorded = cfg.get("wrapper_path")
+    if recorded:
+        wrapper = Path(recorded)
+        if not wrapper.is_absolute():
+            # Recorded by a version that stored --dir verbatim: interpreting it
+            # against the current directory would point at a different file.
+            return "left_relative", None, recorded
+    else:
+        wrapper = Path.home() / ".local" / "bin" / name
+    if not wrapper.exists() and not wrapper.is_symlink():
+        return "absent", wrapper, None
+    if not _wrapper_is_ours(wrapper):
+        return "left_foreign", wrapper, None
+    try:
+        wrapper.unlink()
+    except OSError as exc:
+        return "left_error", wrapper, str(exc)
+    return "removed", wrapper, None
+
+
 def _remove_installed_wrapper(name: str, cfg: dict) -> None:
     """Delete the wrapper for *name*, but only if mcp2cli installed it.
 
@@ -3661,35 +3742,23 @@ def _remove_installed_wrapper(name: str, cfg: dict) -> None:
     unrelated executable that merely shares the baked tool's name is far worse
     than leaving a stale wrapper behind.
     """
-    recorded = cfg.get("wrapper_path")
-    if recorded:
-        wrapper = Path(recorded)
-        if not wrapper.is_absolute():
-            # Recorded by a version that stored --dir verbatim: interpreting it
-            # against the current directory would point at a different file.
-            print(
-                f"Note: left the wrapper for '{name}' in place -- its recorded "
-                f"location {recorded!r} is relative to an unknown directory.",
-                file=sys.stderr,
-            )
-            return
-    else:
-        wrapper = Path.home() / ".local" / "bin" / name
-    if not wrapper.exists() and not wrapper.is_symlink():
-        return
-    if not _wrapper_is_ours(wrapper):
+    status, wrapper, detail = _try_remove_wrapper(name, cfg)
+    if status == "removed":
+        print(f"Removed installed wrapper: {wrapper}")
+    elif status == "left_relative":
+        print(
+            f"Note: left the wrapper for '{name}' in place -- its recorded "
+            f"location {detail!r} is relative to an unknown directory.",
+            file=sys.stderr,
+        )
+    elif status == "left_foreign":
         print(
             f"Note: left {wrapper} in place -- it was not installed by "
             f"mcp2cli bake install.",
             file=sys.stderr,
         )
-        return
-    try:
-        wrapper.unlink()
-    except OSError as exc:
-        print(f"Warning: could not remove {wrapper}: {exc}", file=sys.stderr)
-        return
-    print(f"Removed installed wrapper: {wrapper}")
+    elif status == "left_error":
+        print(f"Warning: could not remove {wrapper}: {detail}", file=sys.stderr)
 
 
 def _bake_remove(argv: list[str]) -> None:
@@ -3741,6 +3810,54 @@ def _bake_update(argv: list[str]) -> None:
     print(f"Baked tool '{args.name}' updated.")
 
 
+def _install_wrapper(
+    baked_name: str, *, dir_arg: str | None = None, force: bool = False
+) -> Path:
+    """Write the wrapper script for a baked tool and record where it landed.
+
+    Shared by ``bake install`` and ``server add``. Raises
+    ``_OAuthCommandError('install_failed', ...)`` instead of printing when the
+    destination is a foreign file, and lets filesystem errors (``OSError``)
+    propagate, so each caller can report in its own style.
+    """
+    dir_arg = dir_arg or os.environ.get("MCP2CLI_BIN_DIR")
+    bin_dir = Path(dir_arg).expanduser() if dir_arg else Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    # Anchor the destination absolutely: a relative --dir like ./scripts means
+    # nothing to a later removal run from a different directory. Only the
+    # directory is resolved -- keeping the final component as-is means a
+    # symlink named after the tool is unlinked itself rather than removal
+    # following it into whatever unrelated file it points at.
+    bin_dir = bin_dir.resolve()
+    wrapper = bin_dir / baked_name
+    # Never clobber (or write through a symlink onto) a file we did not make:
+    # `bake remove` already refuses to delete such files, install should be
+    # symmetric about creating over them.
+    if (wrapper.exists() or wrapper.is_symlink()) and not _wrapper_is_ours(wrapper):
+        if not force:
+            raise _OAuthCommandError(
+                "install_failed",
+                f"{wrapper} already exists and was not installed by "
+                f"mcp2cli bake install; refusing to overwrite it "
+                f"(use --force to replace).",
+            )
+        wrapper.unlink()
+    # Resolve mcp2cli path
+    mcp2cli_bin = shutil.which("mcp2cli") or "mcp2cli"
+    wrapper.write_text(
+        f"#!/bin/sh\n{_WRAPPER_MARKER}\n"
+        f"exec {shlex.quote(mcp2cli_bin)} @{baked_name} \"$@\"\n"
+    )
+    wrapper.chmod(0o755)
+    # Remember where it landed so removal can find it again, including when
+    # --dir put it somewhere other than ~/.local/bin.
+    all_configs = _load_baked_all()
+    if baked_name in all_configs:
+        all_configs[baked_name]["wrapper_path"] = str(wrapper)
+        _save_baked_all(all_configs)
+    return wrapper
+
+
 def _bake_install(argv: list[str]) -> None:
     p = argparse.ArgumentParser(prog="mcp2cli bake install")
     p.add_argument("name")
@@ -3760,46 +3877,355 @@ def _bake_install(argv: list[str]) -> None:
     if cfg is None:
         print(f"Error: no baked tool named '{args.name}'", file=sys.stderr)
         sys.exit(1)
-    dir_arg = args.dir or os.environ.get("MCP2CLI_BIN_DIR")
-    bin_dir = Path(dir_arg).expanduser() if dir_arg else Path.home() / ".local" / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    # Anchor the destination absolutely: a relative --dir like ./scripts means
-    # nothing to a later `bake remove` run from a different directory. Only the
-    # directory is resolved -- keeping the final component as-is means a
-    # symlink named after the tool is unlinked itself rather than removal
-    # following it into whatever unrelated file it points at.
-    bin_dir = bin_dir.resolve()
-    wrapper = bin_dir / args.name
-    # Never clobber (or write through a symlink onto) a file we did not make:
-    # `bake remove` already refuses to delete such files, install should be
-    # symmetric about creating over them.
-    if (wrapper.exists() or wrapper.is_symlink()) and not _wrapper_is_ours(wrapper):
-        if not args.force:
-            print(
-                f"Error: {wrapper} already exists and was not installed by "
-                f"mcp2cli bake install; refusing to overwrite it "
-                f"(use --force to replace).",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        wrapper.unlink()
-    # Resolve mcp2cli path
-    mcp2cli_bin = shutil.which("mcp2cli") or "mcp2cli"
-    wrapper.write_text(
-        f"#!/bin/sh\n{_WRAPPER_MARKER}\n"
-        f"exec {shlex.quote(mcp2cli_bin)} @{args.name} \"$@\"\n"
-    )
-    wrapper.chmod(0o755)
-    # Remember where it landed so `bake remove` can find it again, including
-    # when --dir put it somewhere other than ~/.local/bin.
-    all_configs = _load_baked_all()
-    if args.name in all_configs:
-        all_configs[args.name]["wrapper_path"] = str(wrapper)
-        _save_baked_all(all_configs)
+    try:
+        wrapper = _install_wrapper(args.name, dir_arg=args.dir, force=args.force)
+    except _OAuthCommandError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        sys.exit(1)
     print(f"Installed wrapper: {wrapper}")
     default_dir = Path.home() / ".local" / "bin"
-    if dir_arg is None and str(default_dir) not in os.environ.get("PATH", ""):
+    if (
+        args.dir is None
+        and os.environ.get("MCP2CLI_BIN_DIR") is None
+        and str(default_dir) not in os.environ.get("PATH", "")
+    ):
         print(f"  Note: {default_dir} may not be in your PATH")
+
+
+# ---------------------------------------------------------------------------
+# `server` verb group — registration, listing, authorization, removal
+# ---------------------------------------------------------------------------
+#
+# These four verbs are the CLI-face counterpart of freeman's `fm mcp`: they
+# wrap the baked-tool machinery under a single namespace so a caller (e.g. a
+# thin passthrough shell) never has to compose `bake create` + `bake install`
+# + the `--oauth-*` flags itself. Nothing here reaches into the protocol or
+# OAuth engines; every step delegates to the same functions the standalone
+# flags use.
+#
+# The group is deliberately named `server` (over, say, `mcp` or `registry`):
+# the verbs add/list/auth/remove all operate on one object -- a registered MCP
+# server (its baked config, its credentials, its wrapper). The name is only
+# intercepted as the *first* argv token, exactly like `bake`, so a tool that
+# happens to be called `server` is still reachable as `mcp2cli --mcp URL server`.
+#
+# Registered entries are stored as ordinary baked tools named
+# ``$MCP2CLI_NAME_PREFIX + <name>`` (prefix default ``mcp-``), so `@<baked>`
+# invocation, `bake show`, wrapper handling and the OAuth cache all keep
+# working unchanged.
+
+
+class _StructuredArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser whose usage errors surface as structured JSON.
+
+    The group emits one JSON object on stdout and keeps stderr empty on
+    success; argparse's default ``error()`` (usage prose + exit 2) would break
+    that contract, so it raises a ``_OAuthCommandError`` the dispatcher maps to
+    ``{"ok": false, "error": {"code": "usage", ...}}`` / exit 2 instead.
+    ``--help`` still prints to stdout and exits 0.
+    """
+
+    def error(self, message: str):  # noqa: D401 - argparse hook
+        raise _OAuthCommandError("usage", message)
+
+
+def _name_prefix() -> str:
+    """The naming prefix for server entries (``MCP2CLI_NAME_PREFIX``, default ``mcp-``)."""
+    return os.environ.get("MCP2CLI_NAME_PREFIX", "mcp-")
+
+
+def _server_help() -> None:
+    print("Usage: mcp2cli server <command> [options]\n")
+    print("Commands:")
+    print("  add     Register a server (baked config + wrapper) in one step")
+    print("  list    List registered servers with credential state (--json)")
+    print("  auth    Authorize a registered server (start / --redirect / --status)")
+    print("  remove  Unregister a server (--purge-credentials to forget tokens)")
+    print("\nRegistered names are stored as '<prefix><name>', where the prefix")
+    print("comes from $MCP2CLI_NAME_PREFIX (default: mcp-).")
+    print("Run 'mcp2cli server <command> --help' for command-specific help.")
+
+
+def _server_add(rest: list[str]) -> dict:
+    """Register a server: write its baked config, then install its wrapper."""
+    p = _StructuredArgumentParser(prog="mcp2cli server add")
+    p.add_argument("name", help="Display name (goes after the prefix)")
+    p.add_argument("--url", required=True, help="MCP server URL (HTTP/SSE)")
+    p.add_argument("--oauth", action="store_true", help="Enable OAuth for this server")
+    p.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        metavar="NAME:VALUE",
+        help="Extra HTTP header (repeatable); value supports env:/file: prefixes",
+    )
+    p.add_argument(
+        "--oauth-client-name",
+        default="mcp2cli",
+        help="Client name for OAuth Dynamic Client Registration (default: mcp2cli)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing entry (keeps stored credentials)",
+    )
+    args = p.parse_args(rest)
+
+    if not _BAKE_NAME_RE.match(args.name):
+        raise _OAuthCommandError(
+            "usage", f"invalid name {args.name!r} — must match [a-z][a-z0-9-]*"
+        )
+
+    prefix = _name_prefix()
+    baked = prefix + args.name
+    all_configs = _load_baked_all()
+    existing = all_configs.get(baked)
+    if existing is not None and not args.force:
+        raise _OAuthCommandError(
+            "server_exists",
+            f"'{args.name}' already exists. Use --force to overwrite.",
+        )
+
+    config = _baked_config_template("mcp", args.url)
+    config.update(
+        oauth=args.oauth,
+        oauth_client_name=args.oauth_client_name,
+        auth_headers=[list(t) for t in _parse_kv_list(args.header, ":", "header")],
+    )
+    if existing is not None:
+        # --force rewrites the connection settings but keeps the credentials of
+        # a same-URL entry: the client registration (and its baked id/secret)
+        # lives on so a re-add does not force a fresh DCR + login. The tokens
+        # themselves are keyed by URL in the OAuth cache and are untouched.
+        for field in ("oauth_client_id", "oauth_client_secret"):
+            if existing.get(field):
+                config[field] = existing[field]
+
+    all_configs[baked] = config
+    _save_baked_all(all_configs)
+
+    # The config is on disk before the wrapper is attempted: if installing
+    # fails, the entry exists and only the wrapper is missing, so the fix is a
+    # plain retry with --force rather than a re-registration.
+    try:
+        wrapper = _install_wrapper(baked, force=args.force)
+    except _OAuthCommandError as exc:
+        detail = exc.message
+    except OSError as exc:
+        detail = str(exc)
+    else:
+        return {
+            "ok": True,
+            "name": args.name,
+            "baked_name": baked,
+            "source": args.url,
+            "oauth": args.oauth,
+            "wrapper_path": str(wrapper),
+        }
+    raise _OAuthCommandError(
+        "install_failed",
+        f"'{args.name}' was registered but installing the wrapper failed: "
+        f"{detail} Re-run with --force to retry.",
+    )
+
+
+def _server_list(rest: list[str]) -> dict | None:
+    """List registered servers, each with its credential state."""
+    p = _StructuredArgumentParser(prog="mcp2cli server list")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help='Machine-readable output: {"ok": true, "servers": [...]}',
+    )
+    args = p.parse_args(rest)
+
+    prefix = _name_prefix()
+    configs = _load_baked_all()
+    servers = []
+    for baked in sorted(configs):
+        if not baked.startswith(prefix):
+            continue
+        cfg = configs[baked]
+        source = cfg.get("source")
+        oauth = bool(cfg.get("oauth"))
+        authorized = False
+        status = None
+        if oauth and isinstance(source, str) and source.startswith(("http://", "https://")):
+            try:
+                state = _oauth_status(source)
+            except Exception:  # noqa: BLE001 - listing must not fail on one bad entry
+                state = None
+            if state is not None:
+                authorized = bool(state["authorized"])
+                status = state["status"]
+        entry = {
+            "name": baked[len(prefix):],
+            "source_type": cfg.get("source_type"),
+            "source": source,
+            "oauth": oauth,
+            "authorized": authorized,
+            "wrapper_path": cfg.get("wrapper_path"),
+        }
+        if status is not None:
+            entry["status"] = status
+        servers.append(entry)
+
+    if args.json:
+        return {"ok": True, "servers": servers}
+
+    if not servers:
+        print("No registered servers.")
+        return None
+    print(f"{'Name':<20} {'OAuth':<6} {'Authorized':<11} {'Source':<40}")
+    print("-" * 90)
+    for entry in servers:
+        src = entry["source"] or "?"
+        if len(src) > 38:
+            src = src[:35] + "..."
+        print(
+            f"{entry['name']:<20} {str(entry['oauth']):<6} "
+            f"{str(entry['authorized']):<11} {src:<40}"
+        )
+    return None
+
+
+def _server_auth(rest: list[str]) -> None:
+    """Authorize a registered server (start / finish / status)."""
+    p = _StructuredArgumentParser(prog="mcp2cli server auth")
+    p.add_argument("name")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--redirect",
+        default=None,
+        metavar="URL",
+        help="Complete a started authorization with the URL the browser landed on "
+        "(or '-' to read it from stdin)",
+    )
+    group.add_argument(
+        "--status",
+        action="store_true",
+        help="Print machine-readable credential state (exit 0 if authorized, 10 if not)",
+    )
+    args = p.parse_args(rest)
+
+    baked = _name_prefix() + args.name
+    cfg = _load_baked(baked)
+    if cfg is None:
+        raise _OAuthCommandError("no_such_server", f"'{args.name}' is not registered.")
+    source = cfg.get("source")
+    if not (isinstance(source, str) and source.startswith(("http://", "https://"))):
+        raise _OAuthCommandError(
+            "usage", f"'{args.name}' has a non-HTTP source; OAuth is not supported."
+        )
+
+    # Reuse the exact split-OAuth engine path (discovery, DCR, PKCE, state
+    # check, token exchange) by handing it a namespace shaped like the global
+    # flags. `--oauth-start` is the default, mirroring `server auth <name>`.
+    pre_args = argparse.Namespace(
+        mcp=source,
+        graphql=None,
+        spec=None,
+        base_url=cfg.get("base_url"),
+        mcp_stdio=None,
+        oauth_start=args.redirect is None and not args.status,
+        oauth_finish=args.redirect,
+        oauth_code=None,
+        oauth_state=None,
+        auth_status=args.status,
+        auth_logout=False,
+        oauth_flow=cfg.get("oauth_flow", "auto"),
+        oauth_client_name=cfg.get("oauth_client_name", "mcp2cli"),
+        oauth_scope=cfg.get("oauth_scope"),
+        oauth_client_id=cfg.get("oauth_client_id"),
+        oauth_client_secret=cfg.get("oauth_client_secret"),
+        oauth_redirect_uri=cfg.get("oauth_redirect_uri"),
+    )
+    _handle_oauth_commands(pre_args)
+
+
+def _server_remove(rest: list[str]) -> dict:
+    """Unregister a server, optionally purging its stored credentials first."""
+    p = _StructuredArgumentParser(prog="mcp2cli server remove")
+    p.add_argument("name")
+    p.add_argument(
+        "--purge-credentials",
+        action="store_true",
+        help="Delete stored OAuth tokens/client registration before removing "
+        "(a failed purge aborts and leaves everything in place)",
+    )
+    args = p.parse_args(rest)
+
+    baked = _name_prefix() + args.name
+    all_configs = _load_baked_all()
+    if baked not in all_configs:
+        raise _OAuthCommandError("no_such_server", f"'{args.name}' is not registered.")
+    cfg = all_configs[baked]
+
+    purged = False
+    if args.purge_credentials:
+        source = cfg.get("source")
+        if isinstance(source, str) and source.startswith(("http://", "https://")):
+            try:
+                _purge_credentials(source)
+            except OSError as exc:
+                raise _OAuthCommandError(
+                    "logout_failed",
+                    f"could not remove stored credentials for '{args.name}': {exc}. "
+                    f"Nothing was changed.",
+                )
+            purged = True
+
+    del all_configs[baked]
+    _save_baked_all(all_configs)
+    wrapper_status, _wrapper, _detail = _try_remove_wrapper(baked, cfg)
+    return {
+        "ok": True,
+        "name": args.name,
+        "baked_name": baked,
+        "credentials_purged": purged,
+        "wrapper": wrapper_status,
+    }
+
+
+_SERVER_VERBS = {
+    "add": _server_add,
+    "list": _server_list,
+    "auth": _server_auth,
+    "remove": _server_remove,
+}
+
+
+def _handle_server(argv: list[str]) -> None:
+    """Dispatch the `server` verb group, mapping failures to structured JSON."""
+    if not argv or argv[0] in ("-h", "--help"):
+        _server_help()
+        sys.exit(0 if argv else 1)
+    sub, rest = argv[0], argv[1:]
+    handler = _SERVER_VERBS.get(sub)
+    if handler is None:
+        _emit_structured(
+            {
+                "ok": False,
+                "error": {
+                    "code": "usage",
+                    "message": f"Unknown server subcommand: {sub}",
+                },
+            }
+        )
+        sys.exit(2)
+    try:
+        payload = handler(rest)
+    except SystemExit:
+        # `server auth` delegates to the OAuth command path, which prints its
+        # own JSON and exits; `--help` on a verb does the same via argparse.
+        raise
+    except BaseException as exc:  # noqa: BLE001 - mapped to a JSON error + exit code
+        error_payload, code = _error_payload(exc)
+        _emit_structured(error_payload)
+        sys.exit(code)
+    if payload is not None:
+        _emit_structured(payload)
+    sys.exit(0)
 
 
 # ---------------------------------------------------------------------------
@@ -5956,6 +6382,9 @@ def main():
         if first == "bake":
             _handle_bake(sys.argv[2:])
             return
+        if first == "server":
+            _handle_server(sys.argv[2:])
+            return
         if first.startswith("@"):
             _run_baked(first[1:], sys.argv[2:])
             return
@@ -5971,9 +6400,12 @@ def _build_main_parser() -> argparse.ArgumentParser:
             "subcommands:\n"
             "  bake                Manage baked tool configurations\n"
             "                      (create, list, show, remove, update, install)\n"
+            "  server              Register/list/authorize/remove servers\n"
+            "                      (add, list, auth, remove)\n"
             "  @<name>             Run a previously baked tool\n"
             "\n"
-            "Run 'mcp2cli bake --help' for bake subcommand details."
+            "Run 'mcp2cli bake --help' for bake subcommand details.\n"
+            "Run 'mcp2cli server --help' for the server verb group."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )

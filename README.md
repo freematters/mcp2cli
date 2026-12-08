@@ -404,6 +404,75 @@ marker. With `--dir`/`MCP2CLI_BIN_DIR` nothing is written under `~/.local/bin`.
 
 `bake show` masks the credential values it knows about — the OAuth client secret and every `--auth-header` value — while leaving `env:`/`file:` references readable so the config stays diagnosable. Values baked in with `--env` are printed as stored, so scrub those before pasting the output if an env var carries a token.
 
+### Server verbs — register, list, authorize, remove in one namespace
+
+`bake create` + `bake install` + the `--oauth-*` flags are three mental steps; the
+`server` group collapses them into the four verbs a manager UI or agent actually
+thinks in. Every verb prints one JSON object on **stdout** (stderr stays empty on
+success):
+
+```bash
+# Register a server: writes its baked config AND installs its wrapper
+mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth
+# {"ok": true, "name": "figma", "baked_name": "mcp-figma",
+#  "source": "https://mcp.figma.com/mcp", "oauth": true, "wrapper_path": ".../bin/mcp-figma"}
+mcp2cli server add internal --url https://mcp.internal/mcp --header "X-Team:core"
+mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth --force  # re-register
+
+# List registered servers, each already carrying its credential state
+mcp2cli server list --json
+# {"ok": true, "servers": [{"name": "figma", "source_type": "mcp",
+#   "source": "...", "oauth": true, "authorized": false, "wrapper_path": "..."}]}
+mcp2cli server list                      # human table
+
+# Authorize (split flow: no browser, no blocking)
+mcp2cli server auth figma                # -> {"status": "authorization_required", "authorization_url": ...}
+mcp2cli server auth figma --redirect 'http://127.0.0.1:41234/callback?code=...&state=...'
+mcp2cli server auth figma --status       # exit 0 authorized / 10 not
+
+# Remove; --purge-credentials also deletes the stored tokens/client registration
+mcp2cli server remove figma
+mcp2cli server remove figma --purge-credentials
+```
+
+* **Names are prefixed.** `<name>` (e.g. `figma`) must match `[a-z][a-z0-9-]*`; the
+  stored baked tool is `<prefix><name>`. The prefix comes from
+  **`MCP2CLI_NAME_PREFIX`** (default `mcp-`), so a caller can namespace its entries
+  (e.g. `MCP2CLI_NAME_PREFIX=srv_`) without colliding with hand-made `bake` entries.
+  `server list` and the other verbs only ever see entries carrying the prefix.
+* **Why `server`:** the verbs all operate on one object — a registered MCP server
+  (its baked config, its credentials, its wrapper). The name is only intercepted as
+  the *first* argument, exactly like `bake`, so a tool that happens to be called
+  `server` stays reachable as `mcp2cli --mcp URL server`.
+* **`add` is `bake create` + `bake install` and nothing else.** It reuses the same
+  functions in-process (no subprocess): one command writes the baked config *and*
+  installs the `@<name>` wrapper (into `$MCP2CLI_BIN_DIR`, else `~/.local/bin`).
+  Re-adding an existing name needs `--force`; that rewrites the connection settings
+  but keeps the entry's baked OAuth client id/secret, and never touches the token
+  cache (credentials live under the cache, keyed by URL). If the config is written but
+  the wrapper install fails (e.g. a foreign file sits at the destination), the command
+  exits `22` and tells you to re-run with `--force`.
+* **`auth` is the split-OAuth flow, by name** — the same engine as
+  `--oauth-start` / `--oauth-finish` / `--auth-status`, with the URL and any client
+  settings read from the registered entry. Output shape and exit codes are identical.
+* **`remove` is `bake remove`.** With `--purge-credentials` it runs the `--auth-logout`
+  equivalent **first** (only for an HTTP source); if that fails the whole command aborts
+  and the entry is left untouched.
+* Directories are still located only by `MCP2CLI_CONFIG_DIR` / `MCP2CLI_CACHE_DIR` /
+  `MCP2CLI_BIN_DIR`; no freeman-specific path is compiled in.
+
+Exit codes for the group (the `--auth-status` code `10` also applies to
+`server auth <name> --status`):
+
+| exit | `error.code` | meaning |
+|---|---|---|
+| 0 | – | success |
+| 2 | `usage` | bad flags / invalid name / unknown subcommand |
+| 20 | `no_such_server` | `auth`/`remove` on an unregistered name |
+| 21 | `server_exists` | `add` without `--force` on an existing name |
+| 22 | `install_failed` | config written, wrapper not installed |
+| 23 | `logout_failed` | `remove --purge-credentials` could not delete credentials; nothing changed |
+
 ### Usage-aware tool ranking
 
 mcp2cli tracks tool invocations locally and uses that data to rank `--list` output, reducing token costs for LLM agents working with large servers.
@@ -547,6 +616,16 @@ Bake mode:
   bake remove NAME          Delete a baked tool
   bake install NAME         Create ~/.local/bin wrapper script
   @NAME [args]              Run a baked tool (e.g. mcp2cli @petstore --list)
+
+Server verbs (freeman patch) — one namespace for register/list/auth/remove:
+  server add NAME --url URL [--oauth] [--header NAME:VALUE] [--force]
+  server list [--json]      List servers with credential state
+  server auth NAME [--redirect URL | --status]
+  server remove NAME [--purge-credentials]
+
+  Entries are stored as '<prefix><name>'; the prefix is $MCP2CLI_NAME_PREFIX
+  (default: mcp-). Each verb prints one JSON object on stdout and uses the
+  exit codes in the "Server verbs" section.
 ```
 
 Subcommands and their flags are generated dynamically from the spec or MCP server tool definitions. Run `<subcommand> --help` for details.
