@@ -1366,6 +1366,7 @@ def build_oauth_provider(
     flow: str = "auto",
     manual_callback: bool = False,
     json_events: bool = False,
+    interactive: bool = True,
 ) -> "httpx.Auth":
     """Build an OAuth provider for HTTP connections.
 
@@ -1388,6 +1389,14 @@ def build_oauth_provider(
     manual_callback skips the local callback server entirely and reads the
     redirect URL from stdin instead, for hosts where the browser runs on a
     different machine (issue #71).
+
+    ``interactive=False`` is for a headless holder of the provider -- the
+    session daemon. It never binds a callback listener, never opens a browser
+    and never prompts: stored tokens are used and refreshed as usual, but a
+    step that needs a human (first login, a revoked grant) fails with an error
+    that says how to authorize, instead of blocking a process nobody watches.
+    It also never rewrites the stored client registration, so running next to
+    a foreground login cannot clobber it.
     """
     storage = FileTokenStorage(server_url)
 
@@ -1547,6 +1556,14 @@ def build_oauth_provider(
 
     _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
+    if not interactive and redirect_uri is None:
+        # Nothing will listen on it. Keep whatever a previous login registered
+        # (no port probe, no stale-client wipe) so the stored client stays valid.
+        redirect_uri = (
+            _get_cached_redirect_uri(storage)
+            or f"http://127.0.0.1:{_find_free_port()}/callback"
+        )
+
     if redirect_uri is not None:
         parsed = urlparse(redirect_uri)
         if parsed.scheme != "http":
@@ -1635,7 +1652,20 @@ def build_oauth_provider(
         )
         storage.write_client_info(pre_client_info)
 
-    if manual_callback:
+    if not interactive:
+        _needs_login = (
+            f"OAuth authorization is required for {server_url} but this "
+            f"connection is non-interactive. Authorize with "
+            f"`mcp2cli server auth <name>` (or --oauth-start / --oauth-finish) "
+            f"and retry."
+        )
+
+        async def redirect_handler(auth_url: str) -> None:
+            raise RuntimeError(_needs_login)
+
+        async def callback_handler():
+            raise RuntimeError(_needs_login)
+    elif manual_callback:
         # Nothing on this host can receive the redirect (e.g. a VPS reached
         # over SSH), so print the URL for a browser elsewhere and take the
         # redirect back by hand. The loopback redirect_uri is still what gets
@@ -2200,6 +2230,7 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
         if wanted[0] == "logout":
             # Idempotent: removing credentials that are not there is still success.
             _purge_credentials(server_url)
+            _stop_oauth_sessions_for(server_url)
             _emit_oauth_json(
                 {"ok": True, "status": "logged_out", "server_url": server_url}
             )
@@ -2256,6 +2287,8 @@ def _handle_oauth_commands(pre_args, transport=None) -> bool:
             out = anyio.run(
                 _oauth_finish, provider, server_url, code, state, iss, transport
             )
+            # New tokens on disk: a daemon still holding the old ones must go.
+            _stop_oauth_sessions_for(server_url)
         _emit_oauth_json(out)
         sys.exit(0)
     except SystemExit:
@@ -3408,9 +3441,37 @@ def _save_baked_all(data: dict) -> None:
     _write_private_file(BAKED_FILE, json.dumps(data, indent=2) + "\n")
 
 
-def _baked_to_argv(config: dict) -> list[str]:
-    """Reconstruct CLI argv from a baked config."""
+_SESSION_SOURCE_TYPES = ("mcp", "mcp_stdio")
+
+
+def _baked_uses_session(config: dict) -> bool:
+    """Whether a baked config asks for a persistent session daemon.
+
+    Only an explicit ``"session": true`` on an MCP source counts. A record
+    written before the field existed has no key, and a missing key keeps the
+    historical behaviour (a fresh connection per invocation) rather than
+    silently changing how an existing registration runs.
+    """
+    return (
+        config.get("session") is True
+        and config.get("source_type", "spec") in _SESSION_SOURCE_TYPES
+    )
+
+
+def _baked_to_argv(config: dict, name: str | None = None) -> list[str]:
+    """Reconstruct CLI argv from a baked config.
+
+    With a session-backed config and the baked *name*, the argv is
+    ``--session <name>``: the source, headers, environment, transport and
+    OAuth settings all live in the session daemon (see
+    :func:`_baked_session_config`), so none of them is repeated here.
+    """
     argv: list[str] = []
+    if name is not None and _baked_uses_session(config):
+        argv += ["--session", name]
+        if config.get("cache_ttl") is not None:
+            argv += ["--cache-ttl", str(config["cache_ttl"])]
+        return argv
     st = config.get("source_type", "spec")
     source = config["source"]
     if st == "spec":
@@ -3487,6 +3548,42 @@ def _handle_bake(argv: list[str]) -> None:
     handler(rest)
 
 
+def _add_session_flags(p: argparse.ArgumentParser) -> None:
+    """``--session`` / ``--no-session`` (default: on for MCP sources)."""
+    group = p.add_mutually_exclusive_group()
+    group.add_argument(
+        "--session",
+        dest="session",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Serve through a persistent session daemon: one connection and "
+        "`initialize` shared by every call (the default for MCP sources)",
+    )
+    group.add_argument(
+        "--no-session",
+        dest="session",
+        action="store_const",
+        const=False,
+        help="Connect afresh on every call instead of using a session daemon",
+    )
+
+
+def _resolve_session_choice(session: bool | None, source_type: str) -> bool:
+    """Turn ``--session``/``--no-session``/neither into the stored value.
+
+    Sessions only exist for MCP sources: asking for one on an OpenAPI spec is an
+    error, and an unspecified choice stores an explicit False there.
+    """
+    if source_type not in _SESSION_SOURCE_TYPES:
+        if session:
+            raise _OAuthCommandError(
+                "usage", "--session is only supported for MCP sources (--mcp / --mcp-stdio)"
+            )
+        return False
+    return True if session is None else session
+
+
 def _baked_config_template(source_type: str, source: str) -> dict:
     """A baked-config record with every field at its default.
 
@@ -3509,6 +3606,12 @@ def _baked_config_template(source_type: str, source: str) -> dict:
         "oauth_redirect_uri": None,
         "oauth_flow": "auto",
         "oauth_manual_callback": False,
+        # Serve this tool through a persistent session daemon (one connection +
+        # `initialize` shared by every invocation) instead of reconnecting each
+        # time. Only meaningful for MCP sources; `--no-session` writes False.
+        # Records written before this field existed have no key at all, and a
+        # missing key keeps the old per-call-connection behaviour.
+        "session": True,
         "include": [],
         "exclude": [],
         "methods": [],
@@ -3549,6 +3652,7 @@ def _bake_create(argv: list[str]) -> None:
     p.add_argument("--exclude", default="", help="Comma-separated exclude globs")
     p.add_argument("--methods", default="", help="Comma-separated HTTP methods")
     p.add_argument("--description", default="")
+    _add_session_flags(p)
     p.add_argument("--force", action="store_true", help="Overwrite existing")
     args = p.parse_args(argv)
 
@@ -3585,6 +3689,11 @@ def _bake_create(argv: list[str]) -> None:
 
     auth_headers = [list(t) for t in _parse_kv_list(args.auth_header, ":", "auth header")]
     env_vars = dict(_parse_kv_list(args.env, "=", "env"))
+    try:
+        session = _resolve_session_choice(args.session, source_type)
+    except _OAuthCommandError as exc:
+        print(f"Error: {exc.message}", file=sys.stderr)
+        sys.exit(1)
 
     config = _baked_config_template(source_type, source)
     config.update(
@@ -3605,10 +3714,14 @@ def _bake_create(argv: list[str]) -> None:
         exclude=[x.strip() for x in args.exclude.split(",") if x.strip()],
         methods=[x.strip().upper() for x in args.methods.split(",") if x.strip()],
         description=args.description,
+        session=session,
     )
 
+    overwritten = args.name in all_configs
     all_configs[args.name] = config
     _save_baked_all(all_configs)
+    if overwritten:
+        _stop_baked_session(args.name)  # a running daemon holds the old settings
     print(f"Baked tool '{args.name}' created.")
 
 
@@ -3772,6 +3885,7 @@ def _bake_remove(argv: list[str]) -> None:
     cfg = all_configs[args.name]
     del all_configs[args.name]
     _save_baked_all(all_configs)
+    _stop_baked_session(args.name)
     _remove_installed_wrapper(args.name, cfg)
     print(f"Baked tool '{args.name}' removed.")
 
@@ -3786,6 +3900,7 @@ def _bake_update(argv: list[str]) -> None:
     p.add_argument("--description", default=None)
     p.add_argument("--base-url", default=None)
     p.add_argument("--transport", choices=["auto", "sse", "streamable"], default=None)
+    _add_session_flags(p)
     args = p.parse_args(argv)
     all_configs = _load_baked_all()
     if args.name not in all_configs:
@@ -3806,7 +3921,16 @@ def _bake_update(argv: list[str]) -> None:
         cfg["base_url"] = args.base_url
     if args.transport is not None:
         cfg["transport"] = args.transport
+    if args.session is not None:
+        if args.session and cfg.get("source_type", "spec") not in _SESSION_SOURCE_TYPES:
+            print(
+                "Error: --session is only supported for MCP sources.", file=sys.stderr
+            )
+            sys.exit(1)
+        cfg["session"] = args.session
     _save_baked_all(all_configs)
+    if args.transport is not None or args.session is not None:
+        _stop_baked_session(args.name)  # a running daemon holds the old settings
     print(f"Baked tool '{args.name}' updated.")
 
 
@@ -3964,6 +4088,7 @@ def _server_add(rest: list[str]) -> dict:
         default="mcp2cli",
         help="Client name for OAuth Dynamic Client Registration (default: mcp2cli)",
     )
+    _add_session_flags(p)
     p.add_argument(
         "--force",
         action="store_true",
@@ -3991,6 +4116,7 @@ def _server_add(rest: list[str]) -> dict:
         oauth=args.oauth,
         oauth_client_name=args.oauth_client_name,
         auth_headers=[list(t) for t in _parse_kv_list(args.header, ":", "header")],
+        session=_resolve_session_choice(args.session, "mcp"),
     )
     if existing is not None:
         # --force rewrites the connection settings but keeps the credentials of
@@ -4003,6 +4129,8 @@ def _server_add(rest: list[str]) -> dict:
 
     all_configs[baked] = config
     _save_baked_all(all_configs)
+    if existing is not None:
+        _stop_baked_session(baked)  # a running daemon holds the old settings
 
     # The config is on disk before the wrapper is attempted: if installing
     # fails, the entry exists and only the wrapper is missing, so the fix is a
@@ -4020,6 +4148,7 @@ def _server_add(rest: list[str]) -> dict:
             "baked_name": baked,
             "source": args.url,
             "oauth": args.oauth,
+            "session": config["session"],
             "wrapper_path": str(wrapper),
         }
     raise _OAuthCommandError(
@@ -4065,6 +4194,7 @@ def _server_list(rest: list[str]) -> dict | None:
             "oauth": oauth,
             "authorized": authorized,
             "wrapper_path": cfg.get("wrapper_path"),
+            "session": _session_state(baked, cfg),
         }
         if status is not None:
             entry["status"] = status
@@ -4076,15 +4206,17 @@ def _server_list(rest: list[str]) -> dict | None:
     if not servers:
         print("No registered servers.")
         return None
-    print(f"{'Name':<20} {'OAuth':<6} {'Authorized':<11} {'Source':<40}")
-    print("-" * 90)
+    print(f"{'Name':<20} {'OAuth':<6} {'Authorized':<11} {'Session':<8} {'Source':<40}")
+    print("-" * 100)
     for entry in servers:
         src = entry["source"] or "?"
         if len(src) > 38:
             src = src[:35] + "..."
+        sess = entry["session"]
+        sess_label = ("alive" if sess["alive"] else "idle") if sess["enabled"] else "off"
         print(
             f"{entry['name']:<20} {str(entry['oauth']):<6} "
-            f"{str(entry['authorized']):<11} {src:<40}"
+            f"{str(entry['authorized']):<11} {sess_label:<8} {src:<40}"
         )
     return None
 
@@ -4177,6 +4309,7 @@ def _server_remove(rest: list[str]) -> dict:
 
     del all_configs[baked]
     _save_baked_all(all_configs)
+    _stop_baked_session(baked)
     wrapper_status, _wrapper, _detail = _try_remove_wrapper(baked, cfg)
     return {
         "ok": True,
@@ -4233,13 +4366,290 @@ def _handle_server(argv: list[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
+# Global flags a session daemon cannot honour per call: they change the
+# connection itself (which the daemon already holds), or manage credentials and
+# sessions. A baked invocation carrying one of them runs on the direct path.
+_DIRECT_ONLY_FLAGS = (
+    "root", "auth_header", "env", "oauth", "oauth_client_id",
+    "oauth_client_secret", "oauth_scope", "oauth_redirect_uri",
+    "oauth_manual_callback", "oauth_start", "oauth_finish", "oauth_code",
+    "oauth_state", "auth_status", "auth_logout", "session", "session_list",
+    "session_stop", "session_start", "mcp", "mcp_stdio", "spec", "graphql",
+)
+
+
+def _argv_needs_direct_path(argv: list[str]) -> bool:
+    """Whether *argv* carries a global flag the session path cannot serve."""
+    pre = _build_main_parser()
+    global_argv, _tool_argv = _split_at_subcommand(argv, pre)
+    try:
+        pre_args, _ = pre.parse_known_args(global_argv)
+    except SystemExit:
+        return False  # let the real parse report the usage error
+    if pre_args.transport != "auto":
+        return True
+    return any(getattr(pre_args, flag, None) for flag in _DIRECT_ONLY_FLAGS)
+
+
+def _session_idle_timeout() -> float:
+    """Idle seconds before a baked tool's daemon exits (0 disables; default 1800)."""
+    try:
+        return max(0.0, float(os.environ.get("MCP2CLI_SESSION_IDLE_TIMEOUT", "1800")))
+    except ValueError:
+        return 1800.0
+
+
+def _baked_session_config(name: str, cfg: dict) -> dict:
+    """The daemon configuration for a session-backed baked tool.
+
+    Resolves ``env:``/``file:`` secrets now, in this process, exactly as the
+    direct path does for ``--auth-header`` and the OAuth client credentials, so
+    the daemon never needs the caller's environment to interpret them. Raises
+    :class:`_SessionStartError` for configurations the direct path would also
+    refuse. ``config_hash`` fingerprints everything the daemon holds, which is
+    how a later invocation notices the tool was reconfigured.
+    """
+    source = cfg["source"]
+    is_stdio = cfg.get("source_type") == "mcp_stdio"
+    try:
+        auth_headers = _parse_kv_list(
+            [f"{k}:{v}" for k, v in cfg.get("auth_headers", [])],
+            ":", "auth header", resolve_values=True,
+        )
+        env_vars = dict(
+            _parse_kv_list(
+                [f"{k}={v}" for k, v in cfg.get("env_vars", {}).items()], "=", "env"
+            )
+        )
+    except SystemExit as exc:  # the helpers print a precise message and exit
+        raise _SessionStartError(
+            f"'{name}' has an unusable auth header or env setting"
+        ) from exc
+
+    oauth = None
+    if cfg.get("oauth") or cfg.get("oauth_client_id") or cfg.get("oauth_client_secret"):
+        if is_stdio:
+            raise _SessionStartError("OAuth is not supported with --mcp-stdio")
+        if cfg.get("oauth_client_secret") and not cfg.get("oauth_client_id"):
+            raise _SessionStartError(
+                "--oauth-client-id is required with --oauth-client-secret"
+            )
+        try:
+            client_id = (
+                resolve_secret(cfg["oauth_client_id"]) if cfg.get("oauth_client_id") else None
+            )
+            client_secret = (
+                resolve_secret(cfg["oauth_client_secret"])
+                if cfg.get("oauth_client_secret")
+                else None
+            )
+        except SystemExit as exc:
+            raise _SessionStartError(
+                f"'{name}' has an unresolvable OAuth client credential"
+            ) from exc
+        flow = cfg.get("oauth_flow") or "auto"
+        if flow == "client_credentials" and not (client_id and client_secret):
+            raise _SessionStartError(
+                "--oauth-flow=client_credentials requires both "
+                "--oauth-client-id and --oauth-client-secret"
+            )
+        oauth = {
+            "server_url": source,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "client_name": cfg.get("oauth_client_name") or "mcp2cli",
+            "scope": cfg.get("oauth_scope"),
+            "redirect_uri": cfg.get("oauth_redirect_uri"),
+            "flow": flow,
+            "manual_callback": bool(cfg.get("oauth_manual_callback")),
+        }
+
+    transport = cfg.get("transport", "auto")
+    fingerprint = json.dumps(
+        {
+            "source": source,
+            "is_stdio": is_stdio,
+            "auth_headers": auth_headers,
+            "env_vars": env_vars,
+            "transport": transport,
+            "oauth": oauth,
+        },
+        sort_keys=True,
+    )
+    return _session_daemon_config(
+        name,
+        source,
+        is_stdio,
+        [list(h) for h in auth_headers],
+        env_vars,
+        transport,
+        oauth=oauth,
+        idle_timeout=_session_idle_timeout() or None,
+        config_hash=hashlib.sha256(fingerprint.encode()).hexdigest(),
+    )
+
+
+@contextmanager
+def _session_start_lock(name: str):
+    """Serialize starting one session across concurrent invocations.
+
+    Parallel ``mcp-<name>`` calls on a cold session would otherwise each spawn
+    a daemon and fight over the socket.
+    """
+    _make_private_dir(SESSIONS_DIR)
+    handle = open(SESSIONS_DIR / f"{name}.lock", "a+")
+    try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if IS_WINDOWS:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        handle.close()
+
+
+def _session_matches(name: str, config_hash: str) -> dict | None:
+    """The live daemon's meta if it is running the expected configuration."""
+    meta = _session_read_meta(name)
+    if (
+        meta is not None
+        and _session_endpoint(meta) is not None
+        and meta.get("v") == _SESSION_PROTOCOL_VERSION
+        and meta.get("config_hash") == config_hash
+        and _session_is_alive(meta)
+    ):
+        return meta
+    return None
+
+
+def _ensure_baked_session(name: str, cfg: dict) -> None:
+    """Make sure a daemon running *cfg* is up, starting it if needed.
+
+    Cheap when it already is (one local ping). Raises
+    :class:`_SessionStartError` with the daemon's own reason when it cannot be
+    started; there is deliberately no silent fallback to a per-call connection.
+    """
+    daemon_config = _baked_session_config(name, cfg)
+    config_hash = daemon_config["config_hash"]
+    if _session_matches(name, config_hash) is not None:
+        return
+    with _session_start_lock(name):
+        if _session_matches(name, config_hash) is not None:
+            return  # another invocation won the race
+        meta = _session_read_meta(name)
+        if meta is not None:
+            if _session_endpoint(meta) is not None and _session_is_alive(meta):
+                session_stop(name)  # reconfigured (or an old protocol): replace it
+            else:
+                _session_meta_path(name).unlink(missing_ok=True)
+                _session_sock_path(name).unlink(missing_ok=True)
+
+        oauth = daemon_config.get("oauth")
+        client_credentials = oauth and (
+            oauth["flow"] == "client_credentials"
+            or (oauth["flow"] == "auto" and oauth["client_id"] and oauth["client_secret"])
+        )
+        if oauth and not client_credentials:
+            # The daemon cannot log in interactively, so say so up front rather
+            # than after it has failed to start.
+            try:
+                state = _oauth_status(oauth["server_url"])
+            except Exception:  # noqa: BLE001 - the daemon reports real failures
+                state = None
+            if state is not None and not state["authorized"]:
+                short = name[len(_name_prefix()):] if name.startswith(_name_prefix()) else name
+                raise _SessionStartError(
+                    f"'{name}' is not authorized (credentials: {state['status']}). "
+                    f"Authorize it first: mcp2cli server auth {short}"
+                )
+
+        _make_private_dir(SESSIONS_DIR)
+        _session_log_path(name).unlink(missing_ok=True)  # this attempt's log only
+        try:
+            _spawn_session_daemon(name, daemon_config)
+        except _SessionStartError as exc:
+            detail = _session_log_excerpt(name)
+            raise _SessionStartError(
+                f"could not start the session for '{name}': {exc}"
+                + (f"\n{detail}" if detail else "")
+                + f"\n(session log: {_session_log_path(name)})"
+            ) from exc
+
+
+def _stop_baked_session(name: str) -> None:
+    """Stop and forget a baked tool's session; never fails the caller.
+
+    Used when the tool is removed or reconfigured. A daemon that cannot be
+    stopped is reported, not fatal: the entry's removal must still go through.
+    """
+    try:
+        session_stop(name)
+        (SESSIONS_DIR / f"{name}.lock").unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: could not stop session '{name}': {exc}", file=sys.stderr)
+
+
+def _stop_oauth_sessions_for(server_url: str) -> None:
+    """Stop OAuth-backed daemons for *server_url*; their credentials changed.
+
+    A daemon keeps its tokens in memory, so after a new login or a logout it
+    would keep serving (or failing with) the old ones.
+    """
+    try:
+        for meta in session_list():
+            if meta.get("oauth") and meta.get("source") == server_url:
+                _stop_baked_session(meta["name"])
+    except Exception:  # noqa: BLE001 - credential changes must not fail on this
+        pass
+
+
+def _session_state(name: str, cfg: dict) -> dict:
+    """Session status for ``server list``: configured, and whether it is running."""
+    enabled = _baked_uses_session(cfg)
+    alive = False
+    pid = None
+    meta = _session_read_meta(name)
+    if meta is not None and _session_endpoint(meta) is not None:
+        alive = _session_is_alive(meta)
+        pid = meta.get("pid") if alive else None
+    state = {"enabled": enabled, "alive": alive}
+    if "session" not in cfg:
+        # Registered before sessions existed: runs per-call until re-enabled.
+        state["legacy"] = True
+    if pid is not None:
+        state["pid"] = pid
+    return state
+
+
 def _run_baked(name: str, argv: list[str]) -> None:
     """Load a baked config and run it."""
     cfg = _load_baked(name)
     if cfg is None:
         print(f"Error: no baked tool named '{name}'", file=sys.stderr)
         sys.exit(1)
-    synthetic_argv = _baked_to_argv(cfg) + list(argv)
+    use_session = _baked_uses_session(cfg) and not _argv_needs_direct_path(argv)
+    if use_session:
+        def _revive() -> None:
+            try:
+                _ensure_baked_session(name, cfg)
+            except _SessionStartError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                sys.exit(1)
+
+        _revive()
+        _SESSION_REVIVERS[name] = _revive
+    synthetic_argv = _baked_to_argv(cfg, name if use_session else None) + list(argv)
     bake_config = BakeConfig(
         include=cfg.get("include", []),
         exclude=cfg.get("exclude", []),
@@ -4818,6 +5228,30 @@ def _quiet_windows_resets(fn):
     return _run
 
 
+def _describe_mcp_failure(exc: BaseException, source: str) -> str:
+    """One-line description of a failed MCP connection or call.
+
+    Shared by ``_run_mcp_clean`` and the session daemon so a transport failure
+    reads the same whether it happened in this process or in the daemon.
+    """
+    leaves = _exc_leaves(exc)
+    message = _exc_message(exc)
+    lowered = message.lower()
+    if "401" in lowered or "403" in lowered:
+        hint = (
+            " — the server rejected the request; pass credentials with "
+            "--auth-header 'Name:Value' or use the --oauth-* options"
+        )
+    elif any(_is_disconnect(leaf) for leaf in leaves):
+        hint = (
+            " — the server disconnected unexpectedly; it may have crashed "
+            "or exited. Check the server command and its logs"
+        )
+    else:
+        hint = ""
+    return f"cannot use MCP server at {source}: {message}{hint}"
+
+
 def _run_mcp_clean(fn, source: str):
     """Run an MCP coroutine, reporting failures as one clean error line.
 
@@ -4837,21 +5271,7 @@ def _run_mcp_clean(fn, source: str):
             raise leaves[0]
         if os.environ.get("MCP2CLI_DEBUG"):
             raise
-        message = _exc_message(exc)
-        lowered = message.lower()
-        if "401" in lowered or "403" in lowered:
-            hint = (
-                " — the server rejected the request; pass credentials with "
-                "--auth-header 'Name:Value' or use the --oauth-* options"
-            )
-        elif any(_is_disconnect(leaf) for leaf in leaves):
-            hint = (
-                " — the server disconnected unexpectedly; it may have crashed "
-                "or exited. Check the server command and its logs"
-            )
-        else:
-            hint = ""
-        print(f"Error: cannot use MCP server at {source}: {message}{hint}", file=sys.stderr)
+        print(f"Error: {_describe_mcp_failure(exc, source)}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -5413,9 +5833,20 @@ def _session_endpoint(meta: dict | None) -> dict | None:
     return endpoint if isinstance(endpoint, dict) else None
 
 
+# `sun_path` holds ~104-108 bytes depending on the platform; stay below both.
+_UNIX_SOCKET_PATH_LIMIT = 100
+
+
 def _session_listen(name: str) -> tuple:
     """Create the daemon's listening socket and describe it for clients."""
-    if _session_transport_kind() == "tcp":
+    # A deep cache directory (a nested agent home, a long project path) can push
+    # the socket path past what AF_UNIX can bind. Loopback TCP with the
+    # per-session token is the existing fallback transport; use it instead of
+    # failing to start.
+    too_long = (
+        len(os.fsencode(str(_session_sock_path(name)))) > _UNIX_SOCKET_PATH_LIMIT
+    )
+    if _session_transport_kind() == "tcp" or too_long:
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             # SO_REUSEADDR would let another local process rebind this port
@@ -5593,45 +6024,48 @@ def _session_spawn_kwargs() -> dict:
     return {"start_new_session": True}
 
 
-def session_start(
-    name: str,
-    source: str,
-    is_stdio: bool,
-    auth_headers: list[tuple[str, str]],
-    env_vars: dict[str, str],
-    transport: str = "auto",
-    roots: list[str] | None = None,
-):
-    """Start a persistent session daemon."""
+class _SessionStartError(Exception):
+    """A session daemon could not be started (message is user-facing)."""
+
+
+def _session_start_timeout() -> float:
+    """Seconds to wait for a new daemon to publish its endpoint (default 15).
+
+    ``MCP2CLI_SESSION_START_TIMEOUT`` raises it for servers that are slow to
+    initialize (a stdio server that downloads its package on first run).
+    """
+    try:
+        value = float(os.environ.get("MCP2CLI_SESSION_START_TIMEOUT", ""))
+    except ValueError:
+        return 15.0
+    return value if value > 0 else 15.0
+
+
+def _session_log_excerpt(name: str, limit: int = 600) -> str:
+    """The daemon's own explanation of why it died, from its log.
+
+    The daemon prints ``Error: <one line>`` before its traceback, so prefer the
+    last such line; fall back to the log's tail.
+    """
+    try:
+        text = _session_log_path(name).read_text(errors="replace")
+    except OSError:
+        return ""
+    errors = [ln.strip() for ln in text.splitlines() if ln.startswith("Error:")]
+    if errors:
+        return errors[-1][:limit]
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-5:])[-limit:]
+
+
+def _spawn_session_daemon(name: str, daemon_config: dict) -> dict:
+    """Spawn the daemon, wait for it to publish its endpoint, return its meta.
+
+    Silent: callers decide what to print (``--session-start`` reports success;
+    the lazy start behind a baked tool must keep stdout clean). Raises
+    :class:`_SessionStartError` rather than exiting.
+    """
     _make_private_dir(SESSIONS_DIR)  # it holds session tokens
-
-    # Check if already running
-    meta_path = _session_meta_path(name)
-    if meta_path.exists():
-        meta = _session_read_meta(name)
-        if meta is not None and _session_is_alive(meta):
-            print(
-                f"Session '{name}' is already running (PID {meta.get('pid', '?')})",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        # Stale session — clean up
-        meta_path.unlink(missing_ok=True)
-        _session_sock_path(name).unlink(missing_ok=True)
-
-    # Spawn daemon
-    daemon_config = json.dumps(
-        {
-            "name": name,
-            "source": source,
-            "is_stdio": is_stdio,
-            "auth_headers": auth_headers,
-            "env_vars": env_vars,
-            "transport": transport,
-            "roots": list(roots or []),
-        }
-    )
-
     log_path = _session_log_path(name)
     # Route both streams to the session log rather than /dev/null: sandboxes
     # that deny opening /dev/null (agent runners, hardened containers) would
@@ -5659,29 +6093,107 @@ def session_start(
     if proc.stdin is not None:
         # An early exit can break either write or close; report it below.
         with suppress(BrokenPipeError), proc.stdin:
-            proc.stdin.write(daemon_config.encode("utf-8"))
+            proc.stdin.write(json.dumps(daemon_config).encode("utf-8"))
 
     # Wait until the daemon publishes its endpoint. A file check replaces the
     # old ".sock appeared" probe, which only ever existed on POSIX.
-    deadline = time.time() + 15
+    deadline = time.time() + _session_start_timeout()
     while time.time() < deadline:
         meta = _session_read_meta(name)
         if _session_endpoint(meta) is not None:
             # The daemon reports its own PID; on Windows `sys.executable` can
             # be a venv launcher whose PID is not the interpreter's.
-            print(f"Session '{name}' started (PID {meta.get('pid', proc.pid)})")
-            return
+            meta.setdefault("pid", proc.pid)
+            return meta
         if proc.poll() is not None:
+            raise _SessionStartError(
+                f"session daemon exited with code {proc.returncode}"
+            )
+        time.sleep(0.1)
+
+    proc.kill()
+    raise _SessionStartError("session daemon did not start in time")
+
+
+def _session_daemon_config(
+    name: str,
+    source: str,
+    is_stdio: bool,
+    auth_headers: list[tuple[str, str]],
+    env_vars: dict[str, str],
+    transport: str = "auto",
+    roots: list[str] | None = None,
+    oauth: dict | None = None,
+    idle_timeout: float | None = None,
+    config_hash: str | None = None,
+) -> dict:
+    config = {
+        "name": name,
+        "source": source,
+        "is_stdio": is_stdio,
+        "auth_headers": auth_headers,
+        "env_vars": env_vars,
+        "transport": transport,
+        "roots": list(roots or []),
+    }
+    # Optional keys are only present when used, so a plain `--session-start`
+    # hands the daemon exactly the config it always did.
+    if oauth:
+        config["oauth"] = oauth
+    if idle_timeout:
+        config["idle_timeout"] = idle_timeout
+    if config_hash:
+        config["config_hash"] = config_hash
+    return config
+
+
+def session_start(
+    name: str,
+    source: str,
+    is_stdio: bool,
+    auth_headers: list[tuple[str, str]],
+    env_vars: dict[str, str],
+    transport: str = "auto",
+    roots: list[str] | None = None,
+    oauth: dict | None = None,
+    idle_timeout: float | None = None,
+    config_hash: str | None = None,
+):
+    """Start a persistent session daemon.
+
+    *oauth* (``server_url``, ``client_id``, ``client_secret``, ``client_name``,
+    ``scope``, ``redirect_uri``, ``flow``, ``manual_callback``) makes the daemon
+    authenticate the connection with an OAuth provider built from the stored
+    tokens; the daemon never runs an interactive login.
+    """
+    _make_private_dir(SESSIONS_DIR)  # it holds session tokens
+
+    # Check if already running
+    meta_path = _session_meta_path(name)
+    if meta_path.exists():
+        meta = _session_read_meta(name)
+        if meta is not None and _session_is_alive(meta):
             print(
-                f"Error: session daemon exited with code {proc.returncode}",
+                f"Session '{name}' is already running (PID {meta.get('pid', '?')})",
                 file=sys.stderr,
             )
             sys.exit(1)
-        time.sleep(0.1)
+        # Stale session — clean up
+        meta_path.unlink(missing_ok=True)
+        _session_sock_path(name).unlink(missing_ok=True)
 
-    print("Error: session daemon did not start in time", file=sys.stderr)
-    proc.kill()
-    sys.exit(1)
+    try:
+        meta = _spawn_session_daemon(
+            name,
+            _session_daemon_config(
+                name, source, is_stdio, auth_headers, env_vars, transport,
+                roots, oauth, idle_timeout, config_hash,
+            ),
+        )
+    except _SessionStartError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Session '{name}' started (PID {meta.get('pid', '?')})")
 
 
 def _extract_content_parts(content_list, *, attrs=("text", "data")) -> str:
@@ -5819,6 +6331,9 @@ def _run_session_daemon(config_json: str):
     env_vars = config["env_vars"]
     transport = config["transport"]
     roots = config.get("roots", [])
+    oauth_cfg = config.get("oauth") or None
+    idle_timeout = float(config.get("idle_timeout") or 0)
+    config_hash = config.get("config_hash")
 
     sock_path = _session_sock_path(name)
     meta_path = _session_meta_path(name)
@@ -5853,8 +6368,27 @@ def _run_session_daemon(config_json: str):
                     "endpoint": endpoint,
                     "token": token,
                     "v": _SESSION_PROTOCOL_VERSION,
+                    # What a baked-tool client compares to decide whether this
+                    # daemon still matches the tool's current configuration.
+                    "config_hash": config_hash,
+                    "oauth": oauth_cfg is not None,
                 },
             )
+
+            def _owns_published_files() -> bool:
+                """True while the files at our paths are still ours.
+
+                A daemon that reset itself removed them so a replacement could
+                bind the same paths; its late cleanup must not delete the
+                replacement's.
+                """
+                published = _session_read_meta(name) or {}
+                return published.get("token") == token
+
+            def _unpublish():
+                if _owns_published_files():
+                    meta_path.unlink(missing_ok=True)
+                    sock_path.unlink(missing_ok=True)
 
             try:
                 _shutdown = False
@@ -5868,12 +6402,23 @@ def _run_session_daemon(config_json: str):
                 if not IS_WINDOWS:
                     signal.signal(signal.SIGTERM, _on_sigterm)
 
+                # Idle expiry: a baked tool's daemon would otherwise outlive
+                # every agent that used it. The next call starts a new one.
+                in_flight = 0
+                last_activity = time.monotonic()
+
                 def _blocking_accept():
                     """Accept a connection in a thread (blocks until connection or timeout)."""
                     while not _shutdown:
                         try:
                             return server_sock.accept()
                         except socket.timeout:
+                            if (
+                                idle_timeout
+                                and in_flight == 0
+                                and time.monotonic() - last_activity > idle_timeout
+                            ):
+                                return None, None
                             continue
                         except OSError:
                             return None, None
@@ -5897,7 +6442,8 @@ def _run_session_daemon(config_json: str):
                 dispatch_lock = anyio.Lock()
 
                 async def _handle(conn):
-                    nonlocal _shutdown
+                    nonlocal _shutdown, in_flight, last_activity
+                    in_flight += 1
                     try:
                         conn.settimeout(5)
                         raw = await anyio.to_thread.run_sync(
@@ -5939,9 +6485,21 @@ def _run_session_daemon(config_json: str):
                                     {"id": req_id, "result": resp_data}
                                 )
                             except Exception as e:
-                                response = json.dumps(
-                                    {"id": req_id, "error": str(e)}
-                                )
+                                failure = {"id": req_id, "error": str(e)}
+                                kind = _classify_session_failure(e)
+                                if kind is not None:
+                                    # The connection to the server is gone: this
+                                    # daemon is useless. Unpublish it so the next
+                                    # call starts a fresh one, and tell the client
+                                    # whether *this* request can safely be re-sent.
+                                    failure["reset"] = True
+                                    failure["retryable"] = (
+                                        kind == "not_delivered"
+                                        or method in _IDEMPOTENT_SESSION_METHODS
+                                    )
+                                    _unpublish()
+                                    _shutdown = True
+                                response = json.dumps(failure)
 
                         # A tool call can outlast the 5s receive timeout.
                         conn.settimeout(None)
@@ -5950,6 +6508,8 @@ def _run_session_daemon(config_json: str):
                     except Exception:
                         pass
                     finally:
+                        in_flight -= 1
+                        last_activity = time.monotonic()
                         conn.close()
 
                 # Each connection is served in its own task, so a ping (and
@@ -5967,8 +6527,7 @@ def _run_session_daemon(config_json: str):
 
             finally:
                 server_sock.close()
-                sock_path.unlink(missing_ok=True)
-                meta_path.unlink(missing_ok=True)
+                _unpublish()
 
         if is_stdio:
             from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -5981,9 +6540,26 @@ def _run_session_daemon(config_json: str):
                     await _run_with_session(session)
         else:
             headers = dict(auth_headers) if auth_headers else None
+            oauth_provider = None
+            if oauth_cfg:
+                # Same provider `_setup_oauth` builds for a foreground call,
+                # minus the interactive steps: the daemon has no terminal.
+                oauth_provider = build_oauth_provider(
+                    oauth_cfg["server_url"],
+                    client_id=oauth_cfg.get("client_id"),
+                    client_secret=oauth_cfg.get("client_secret"),
+                    client_name=oauth_cfg.get("client_name") or "mcp2cli",
+                    scope=oauth_cfg.get("scope"),
+                    redirect_uri=oauth_cfg.get("redirect_uri"),
+                    flow=oauth_cfg.get("flow") or "auto",
+                    manual_callback=bool(oauth_cfg.get("manual_callback")),
+                    interactive=False,
+                )
 
             async def _via_streamable():
-                async with _streamable_streams(source, headers=headers) as (
+                async with _streamable_streams(
+                    source, headers=headers, auth=oauth_provider
+                ) as (
                     read,
                     write,
                 ):
@@ -5993,7 +6569,9 @@ def _run_session_daemon(config_json: str):
             async def _via_sse():
                 from mcp.client.sse import sse_client
 
-                async with sse_client(source, headers=headers) as (read, write):
+                async with sse_client(
+                    source, headers=headers, auth=oauth_provider
+                ) as (read, write):
                     async with ClientSession(read, write, list_roots_callback=_roots_callback(roots)) as session:
                         await _run_with_session(session)
 
@@ -6004,33 +6582,116 @@ def _run_session_daemon(config_json: str):
             else:
                 await _run_auto_transport(_via_streamable, _via_sse)
 
-    anyio.run(_quiet_windows_resets(_daemon))
+    try:
+        anyio.run(_quiet_windows_resets(_daemon))
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        # The log is all a lazily started daemon's caller has to go on: lead
+        # with a one-line cause (what `_session_log_excerpt` looks for), then
+        # keep the full traceback for debugging.
+        leaves = _exc_leaves(exc)
+        if not (
+            len(leaves) == 1 and isinstance(leaves[0], (SystemExit, KeyboardInterrupt))
+        ):
+            print(f"Error: {_describe_mcp_failure(exc, source)}", file=sys.stderr)
+        raise
+
+
+# Methods whose request can be sent again after a reset without side effects.
+_IDEMPOTENT_SESSION_METHODS = frozenset(
+    {
+        "list_tools",
+        "list_resources",
+        "read_resource",
+        "list_resource_templates",
+        "list_prompts",
+        "get_prompt",
+        "complete",
+    }
+)
+
+
+def _classify_session_failure(exc: BaseException) -> str | None:
+    """Tell a dead server connection from an ordinary failed request.
+
+    Returns ``"not_delivered"`` when the server provably never saw the request
+    (the streamable-HTTP session had expired: HTTP 404), ``"transport"`` when
+    the connection broke and the request may or may not have been processed,
+    and None for an error the server itself reported (bad arguments, a tool
+    that raised), which leaves the connection usable.
+    """
+    if "session terminated" in str(exc).lower():
+        return "not_delivered"
+    transport_errors: tuple[type[BaseException], ...] = (
+        anyio.ClosedResourceError,
+        anyio.BrokenResourceError,
+        anyio.EndOfStream,
+        ConnectionError,
+        httpx.ConnectError,
+        httpx.RemoteProtocolError,
+    )
+    return "transport" if isinstance(exc, transport_errors) else None
+
+
+# Per-process hooks that bring a baked tool's daemon back (see `_run_baked`).
+_SESSION_REVIVERS: dict = {}  # baked name -> zero-arg callable that revives its daemon
 
 
 def _session_request(name: str, method: str, params: dict | None = None) -> any:
-    """Send a request to a session daemon and return the result."""
-    meta = _session_read_meta(name)
-    if _session_endpoint(meta) is None:
-        if meta is not None and _session_is_alive(meta):
-            print(
-                f"Error: session '{name}' was started by an older mcp2cli. "
-                f"Run --session-stop {name} and start it again.",
-                file=sys.stderr,
-            )
-        else:
-            print(f"Error: session '{name}' not found", file=sys.stderr)
-        sys.exit(1)
+    """Send a request to a session daemon and return the result.
 
-    try:
-        response = _session_send(meta, method, params)
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"Error: session '{name}' is not reachable: {exc}", file=sys.stderr)
-        sys.exit(1)
+    When a reviver is registered for *name* (baked tools), a daemon that has
+    gone away -- idle expiry, a crash, or its own reset after losing the server
+    connection -- is started again and the request re-sent once, but only when
+    re-sending cannot repeat a side effect: the daemon was never reached, or the
+    request is read-only, or the server provably never saw it.
+    """
+    revive = _SESSION_REVIVERS.get(name)
+    for attempt in (0, 1):
+        can_retry = revive is not None and attempt == 0
+        meta = _session_read_meta(name)
+        if _session_endpoint(meta) is None:
+            if can_retry:
+                revive()
+                continue
+            if meta is not None and _session_is_alive(meta):
+                print(
+                    f"Error: session '{name}' was started by an older mcp2cli. "
+                    f"Run --session-stop {name} and start it again.",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"Error: session '{name}' not found", file=sys.stderr)
+            sys.exit(1)
 
-    if "error" in response:
-        print(f"Error: {response['error']}", file=sys.stderr)
-        sys.exit(1)
-    return response["result"]
+        try:
+            response = _session_send(meta, method, params)
+        except (OSError, json.JSONDecodeError) as exc:
+            # Refused/missing endpoint: the request never reached a daemon.
+            unsent = isinstance(exc, (ConnectionRefusedError, FileNotFoundError))
+            if can_retry and (unsent or method in _IDEMPOTENT_SESSION_METHODS):
+                revive()
+                continue
+            print(f"Error: session '{name}' is not reachable: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+        if "error" in response:
+            if response.get("reset"):
+                if can_retry and response.get("retryable"):
+                    revive()
+                    continue
+                print(
+                    f"Error: {response['error']}\n"
+                    f"The connection to the server was lost and the session was "
+                    f"reset; run the command again to reconnect.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            print(f"Error: {response['error']}", file=sys.stderr)
+            sys.exit(1)
+        return response["result"]
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
@@ -6780,6 +7441,7 @@ def _handle_session_operations(
     env_vars: dict[str, str],
     remaining: list[str],
     search_pattern: str | None,
+    bake_config: BakeConfig | None = None,
 ) -> bool:
     """Handle --session-list, --session-stop, --session-start, --session.
 
@@ -6828,23 +7490,58 @@ def _handle_session_operations(
     sess_name = pre_args.session
     _sess_out = dict(
         pretty=pre_args.pretty, raw=pre_args.raw, toon=pre_args.toon,
-        json_output=pre_args.json_output,
+        json_output=pre_args.json_output, head=pre_args.head,
     )
+    meta = _session_read_meta(sess_name) or {}
+    src_hash = _source_hash_for(meta["source"]) if meta.get("source") else ""
+
+    def _tools() -> list[dict]:
+        """The session's tool definitions.
+
+        A baked tool reuses the on-disk tool-list cache the direct path uses
+        (same TTL, ``--refresh`` honoured), which saves a round trip to the
+        server on every call. A bare ``--session`` keeps asking the daemon.
+        """
+        if bake_config is None or not meta.get("source"):
+            return _session_request(sess_name, "list_tools")
+        key = pre_args.cache_key or cache_key_for(
+            {"session": sess_name, "source": meta["source"], "tool_payload_version": 2}
+        )
+        if not pre_args.refresh:
+            cached = load_cached(f"{key}_tools", pre_args.cache_ttl)
+            if cached is not None:
+                return cached
+        tools = _session_request(sess_name, "list_tools")
+        save_cache(f"{key}_tools", tools)
+        return tools
+
+    def _commands(tools: list[dict]) -> list[CommandDef]:
+        commands = extract_mcp_commands(tools)
+        if bake_config:
+            commands = filter_commands(
+                commands, bake_config.include, bake_config.exclude, bake_config.methods,
+            )
+        return commands
+
+    def _list(commands: list[CommandDef]) -> None:
+        list_mcp_commands(
+            commands, verbose=pre_args.verbose, compact=pre_args.compact,
+            source_hash=src_hash, sort_mode=pre_args.sort_mode, top=pre_args.top,
+            json_output=pre_args.json_output, pretty=pre_args.pretty,
+        )
+
+    quiet_header = pre_args.compact or pre_args.json_output
+
     if pre_args.complete:
         result = _session_request(
             sess_name, "complete", {"spec": pre_args.complete}
         )
-        output_result(result, head=pre_args.head, **_sess_out)
+        output_result(result, **_sess_out)
         return True
 
     if pre_args.schema_tool:
-        print_tool_schema(
-            _session_request(sess_name, "list_tools"),
-            pre_args.schema_tool,
-            pretty=pre_args.pretty,
-        )
+        print_tool_schema(_tools(), pre_args.schema_tool, pretty=pre_args.pretty)
         return True
-
 
     if pre_args.list_resources:
         result = _session_request(sess_name, "list_resources")
@@ -6878,47 +7575,39 @@ def _handle_session_operations(
         output_result(result, **_sess_out)
         return True
     if pre_args.list_commands:
-        result = _session_request(sess_name, "list_tools")
-        commands = extract_mcp_commands(result)
+        commands = _commands(_session_request(sess_name, "list_tools"))
         if search_pattern:
             commands = _filter_commands(commands, search_pattern)
             if not commands:
                 if pre_args.json_output:
-                    list_mcp_commands(
-                        commands, verbose=pre_args.verbose,
-                        json_output=True, pretty=pre_args.pretty,
-                    )
+                    _list(commands)
                 else:
                     print(f"\nNo tools matching '{search_pattern}'.")
                 return True
-            if not pre_args.json_output:
+            if not quiet_header:
                 print(f"\nTools matching '{search_pattern}':")
-        elif not pre_args.json_output:
+        elif not quiet_header:
             print("\nAvailable tools:")
-        list_mcp_commands(
-            commands, verbose=pre_args.verbose,
-            json_output=pre_args.json_output, pretty=pre_args.pretty,
-        )
+        _list(commands)
         return True
 
     # Tool call via session
+    tools = _tools()
+    commands = _commands(tools)
     if not remaining:
-        result = _session_request(sess_name, "list_tools")
-        commands = extract_mcp_commands(result)
-        if not pre_args.json_output:
+        if not quiet_header:
             print("Available tools:")
-        list_mcp_commands(
-            commands, verbose=pre_args.verbose,
-            json_output=pre_args.json_output, pretty=pre_args.pretty,
-        )
-        if not pre_args.json_output:
+        _list(commands)
+        if not quiet_header:
             print("\nUse --list for the same output, or provide a subcommand.")
         return True
 
-    tools = _session_request(sess_name, "list_tools")
-    commands = extract_mcp_commands(tools)
     pre_for_session = argparse.ArgumentParser(add_help=False)
-    parser = build_argparse(commands, pre_for_session, schema_flag=True)
+    prog, description = _parser_branding(bake_config)
+    parser = build_argparse(
+        commands, pre_for_session, prog=prog, description=description,
+        schema_flag=True,
+    )
     args = parser.parse_args(remaining)
 
     if not hasattr(args, "_cmd"):
@@ -6966,6 +7655,8 @@ def _handle_session_operations(
             sys.exit(1)
         result = payload
     output_result(result, **_sess_out)
+    if src_hash:
+        record_usage(src_hash, cmd.tool_name or cmd.name)
     return True
 
 
@@ -7163,7 +7854,7 @@ def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
     oauth_provider = _setup_oauth(pre_args)
 
     if _handle_session_operations(
-        pre_args, auth_headers, env_vars, remaining, search_pattern
+        pre_args, auth_headers, env_vars, remaining, search_pattern, bake_config
     ):
         return
 

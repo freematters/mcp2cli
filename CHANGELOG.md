@@ -3,6 +3,38 @@
 ## Unreleased — freeman-patches (on top of upstream 3.10.0)
 
 ### Added
+- **Session-backed baked tools.** A baked MCP tool (`bake create --mcp/--mcp-stdio`,
+  every `server add` entry) is now served by a persistent session daemon: the first
+  `@name` call starts it lazily, later calls reuse its single connection (one TLS
+  handshake + `initialize` instead of one per invocation).
+  - New baked field `"session"` (default `true` for MCP sources); `--session` /
+    `--no-session` on `bake create` and `server add`, and on `bake update`.
+    **`--no-session` restores the old connect-per-call behaviour.** Records written
+    before the field existed have no key and keep that behaviour until opted in.
+  - `_baked_to_argv(config, name)` yields `--session <name>` (no `--mcp`/headers/oauth
+    flags; the daemon holds them). Flags a daemon cannot honour per call (`--root`,
+    `--auth-header`, `--env`, `--transport`, `--oauth*`, `--auth-status`, `--auth-logout`,
+    `--session*`) run on the direct path.
+  - The session daemon supports **OAuth**: `session_start(..., oauth={server_url,
+    client_id, client_secret, client_name, scope, redirect_uri, flow,
+    manual_callback})` builds the provider with the new
+    `build_oauth_provider(..., interactive=False)` (headless: no callback listener, no
+    browser, no prompt; stored tokens are used and refreshed, a missing login fails with
+    `server auth <name>` guidance). Completing `server auth` or `--auth-logout` stops the
+    OAuth daemons for that URL.
+  - Lazy start under a per-session file lock (parallel cold calls start one daemon);
+    startup failures exit non-zero with the daemon's own error and log path, no silent
+    fallback. A reconfigured tool (`config_hash` mismatch) replaces its daemon.
+  - Self-healing: dead/idle daemon restart; on server session loss the daemon resets and
+    side-effect-free requests are re-sent once. `MCP2CLI_SESSION_IDLE_TIMEOUT` (default
+    1800 s, 0 = never) and `MCP2CLI_SESSION_START_TIMEOUT` (default 15 s).
+  - `bake remove`/`server remove`/`--force` re-registration/`bake update` stop the
+    session. `server list` carries `session: {enabled, alive, pid?, legacy?}` per entry
+    and `server add` reports `session`.
+  - Session clients honour bake include/exclude and branding, the tool-list cache
+    (`--cache-ttl`/`--refresh`), `--compact/--sort/--top` and `--head`.
+  - Session sockets fall back to loopback TCP when the path would exceed `AF_UNIX`
+    limits.
 - **`server` verb group** — `mcp2cli server add|list|auth|remove`, the CLI face
   of freeman's `fm mcp`. It wraps the existing baked-tool machinery under one
   namespace (no new engine code):
