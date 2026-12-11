@@ -404,6 +404,68 @@ marker. With `--dir`/`MCP2CLI_BIN_DIR` nothing is written under `~/.local/bin`.
 
 `bake show` masks the credential values it knows about — the OAuth client secret and every `--auth-header` value — while leaving `env:`/`file:` references readable so the config stays diagnosable. Values baked in with `--env` are printed as stored, so scrub those before pasting the output if an env var carries a token.
 
+### Session-backed baked tools — one connection for every call
+
+A baked **MCP** tool (`bake create --mcp/--mcp-stdio`, and every `server add` entry) is
+served by a persistent session daemon by default. The first `mcp2cli @name ...` starts the
+daemon lazily (it connects and runs `initialize` once); every later call talks to it over
+the local session socket instead of opening a new transport, so a call no longer pays a
+fresh TLS handshake + `initialize` — only the tool call itself.
+
+```bash
+mcp2cli bake create myfs --mcp-stdio "npx -y @modelcontextprotocol/server-filesystem /tmp"
+mcp2cli @myfs list-directory --path /tmp   # starts the daemon (named "myfs"), connects once
+mcp2cli @myfs list-directory --path /tmp   # reuses it
+mcp2cli --session-list                     # myfs   stdio   alive  PID=...
+mcp2cli bake remove myfs                   # also stops the daemon
+```
+
+How it behaves:
+
+* **Stored as `"session": true`** in the baked record; `bake create`/`server add` take
+  `--session` (the default for MCP sources) or **`--no-session`**, and `bake update NAME
+  --session|--no-session` switches an existing tool. `--no-session` is the way back to the
+  old connect-per-call behaviour. OpenAPI baked tools never use sessions.
+* **Records written before this field existed** have no `session` key and keep running
+  per-call, exactly as before — nothing changes under an existing registration until you
+  opt in (`bake update NAME --session`, or `server add NAME ... --force`). `server list
+  --json` marks them `"session": {"enabled": false, "legacy": true, ...}`.
+* **`@name` argv is `--session <name>`.** The source, headers, env, transport and OAuth
+  settings live in the daemon, resolved (`env:`/`file:`) by the client when it starts it.
+  A call that carries a flag the daemon cannot honour per call (`--root`, `--auth-header`,
+  `--env`, `--transport`, `--oauth*`, `--auth-status`, `--auth-logout`, `--session*`) runs on
+  the direct path instead.
+* **Errors are real.** If the daemon cannot start (server unreachable, bad credentials,
+  command not found) the call exits non-zero with the daemon's own message and the session
+  log path; it never silently falls back to the slow path.
+* **Reconfiguration is noticed.** `server add --force`, `bake create --force`, `bake
+  update`, `bake remove` and `server remove` stop the daemon; editing `baked.json` (or a
+  rotated `env:`/`file:` secret) makes the next call replace it, because the daemon records
+  a fingerprint of the connection settings it was started with.
+* **Self-healing.** A daemon that disappeared (idle expiry, crash) is started again; when
+  the server forgot the session (HTTP 404 "Session terminated") or the connection broke,
+  the daemon resets itself and a request that cannot have had a side effect (it never
+  reached the server, or it is read-only) is re-sent once. A tool call that may already
+  have run is *not* re-sent: it fails with the error and "run the command again".
+* **Idle expiry.** A baked tool's daemon exits after `MCP2CLI_SESSION_IDLE_TIMEOUT`
+  seconds without requests (default `1800`, `0` = never) so it cannot outlive its users;
+  the next call starts a new one. `MCP2CLI_SESSION_START_TIMEOUT` (default `15`) bounds how
+  long a start may take.
+* **OAuth works in the daemon.** The daemon builds the same provider a foreground
+  `--oauth` call does (`build_oauth_provider(..., interactive=False)`) from the baked
+  `oauth_*` fields and uses it as the transport's `auth=`: stored tokens are used and
+  refreshed in place. It never runs a login (it has no terminal and binds no callback
+  port): an unauthorized server fails fast with `Authorize it first: mcp2cli server auth
+  <name>`. A completed `server auth ... --redirect` or `--auth-logout` stops the matching
+  daemon so it does not keep serving the old tokens.
+* **The tool list is cached** on disk like the direct path (`--cache-ttl`, `--refresh`), so
+  a call is a single request to the daemon.
+* **Caveats.** Calls to one server are serialized by its daemon (the existing session
+  behaviour), where per-call connections ran in parallel. A stdio server is one long-lived
+  process started in the *first* caller's working directory and environment; use
+  `--no-session` for servers that depend on the caller's cwd. The socket falls back to
+  loopback TCP when the cache directory is too deep for an `AF_UNIX` path.
+
 ### Server verbs — register, list, authorize, remove in one namespace
 
 `bake create` + `bake install` + the `--oauth-*` flags are three mental steps; the
@@ -415,14 +477,16 @@ success):
 # Register a server: writes its baked config AND installs its wrapper
 mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth
 # {"ok": true, "name": "figma", "baked_name": "mcp-figma",
-#  "source": "https://mcp.figma.com/mcp", "oauth": true, "wrapper_path": ".../bin/mcp-figma"}
+#  "source": "https://mcp.figma.com/mcp", "oauth": true, "session": true,
+#  "wrapper_path": ".../bin/mcp-figma"}
 mcp2cli server add internal --url https://mcp.internal/mcp --header "X-Team:core"
 mcp2cli server add figma --url https://mcp.figma.com/mcp --oauth --force  # re-register
 
 # List registered servers, each already carrying its credential state
 mcp2cli server list --json
 # {"ok": true, "servers": [{"name": "figma", "source_type": "mcp",
-#   "source": "...", "oauth": true, "authorized": false, "wrapper_path": "..."}]}
+#   "source": "...", "oauth": true, "authorized": false, "wrapper_path": "...",
+#   "session": {"enabled": true, "alive": false}}]}
 mcp2cli server list                      # human table
 
 # Authorize (split flow: no browser, no blocking)
@@ -612,7 +676,7 @@ Bake mode:
   bake create NAME [opts]   Save connection settings as a named tool
   bake list                 List all baked tools
   bake show NAME            Show config (secrets masked)
-  bake update NAME [opts]   Update a baked tool
+  bake update NAME [opts]   Update a baked tool (--session/--no-session)
   bake remove NAME          Delete a baked tool
   bake install NAME         Create ~/.local/bin wrapper script
   @NAME [args]              Run a baked tool (e.g. mcp2cli @petstore --list)

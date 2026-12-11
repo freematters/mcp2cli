@@ -106,6 +106,7 @@ class TestAdd:
             "baked_name": "mcp-figma",
             "source": URL,
             "oauth": True,
+            "session": True,
             "wrapper_path": str(tmp_path / "bin" / "mcp-figma"),
         }
         baked = _baked(env)

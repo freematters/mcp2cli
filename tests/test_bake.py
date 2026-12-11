@@ -247,12 +247,26 @@ class TestBakedToArgv:
 # ---------------------------------------------------------------------------
 
 
+_CACHE_DIRS_USED: set[Path] = set()
+
+
+@pytest.fixture(autouse=True)
+def _stop_baked_sessions():
+    """Baked MCP tools run through a session daemon; reap what a test started."""
+    yield
+    for cache_dir in list(_CACHE_DIRS_USED):
+        for meta in (cache_dir / "sessions").glob("*.json"):
+            _run("--session-stop", meta.stem, cache_dir=cache_dir)
+    _CACHE_DIRS_USED.clear()
+
+
 def _run(*args, config_dir=None, cache_dir=None, cwd=None):
     env = os.environ.copy()
     if config_dir:
         env["MCP2CLI_CONFIG_DIR"] = str(config_dir)
     if cache_dir:
         env["MCP2CLI_CACHE_DIR"] = str(cache_dir)
+        _CACHE_DIRS_USED.add(Path(cache_dir))
     cmd = [sys.executable, "-m", "mcp2cli", *args]
     return subprocess.run(
         cmd,
