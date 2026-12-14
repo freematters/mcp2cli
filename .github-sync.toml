@@ -17,7 +17,16 @@ github_url = "https://github.com/freematters/mcp2cli.git"
 # Refs pushed to the mirror. `+` allows a non-fast-forward update; nothing is
 # ever deleted (we don't use `push --mirror`), so refs that only exist on the
 # GitHub side are left alone.
+#
+# Only the fork's own branches are mirrored. Upstream's transient branches
+# (address-pr-*, etc.) are deliberately left out: they carry an older
+# `.github/workflows/publish.yml`, and *creating* a new branch that touches a
+# workflow file is refused unless the credential has the `workflow` scope
+# (true for both a classic token and a GitHub App without the Workflows
+# permission). `main` / `freeman-patches` already exist on the mirror, so
+# ordinary updates to them don't hit that rule.
 refspecs = [
-  "+refs/heads/*:refs/heads/*",
+  "+refs/heads/main:refs/heads/main",
+  "+refs/heads/freeman-patches:refs/heads/freeman-patches",
   "+refs/tags/*:refs/tags/*",
 ]
