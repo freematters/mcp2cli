@@ -1,0 +1,23 @@
+# GitHub mirror config (consumed by scripts/sync_to_github.py).
+#
+# Sync model: one-way, history-preserving mirror of this GitLab repo
+# (amplify/mcp2cli) to the public GitHub fork github.com/freematters/mcp2cli.
+#
+# History is kept on purpose: this repo is a fork of the open-source
+# knowsuchagency/mcp2cli, so the GitHub side stays a real fork (shares the
+# upstream commit graph, can keep pulling upstream). No whitelist / redaction
+# is applied — the repository contains no company-confidential content.
+#
+# Credentials come from the environment (a GitHub App installation token);
+# never commit a token here. See scripts/sync_to_github.py.
+
+[target]
+github_url = "https://github.com/freematters/mcp2cli.git"
+
+# Refs pushed to the mirror. `+` allows a non-fast-forward update; nothing is
+# ever deleted (we don't use `push --mirror`), so refs that only exist on the
+# GitHub side are left alone.
+refspecs = [
+  "+refs/heads/*:refs/heads/*",
+  "+refs/tags/*:refs/tags/*",
+]

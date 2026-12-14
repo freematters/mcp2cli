@@ -1,0 +1,10 @@
+# CI for the mcp2cli fork.
+#
+# Currently one job: mirror pushes to github.com/freematters/mcp2cli (history
+# preserved). See `.gitlab/ci/github-sync.yml`.
+
+stages:
+  - mirror
+
+include:
+  - local: .gitlab/ci/github-sync.yml

@@ -1,0 +1,38 @@
+# Mirror this repo to github.com/freematters/mcp2cli (history preserved).
+#
+# Triggered on every push to a mirrored branch (main / freeman-patches). The
+# job runs `scripts/sync_to_github.py`, which mints a GitHub App installation
+# token and pushes all branches + tags, preserving history. See the script
+# header and `.github-sync.toml` for the model.
+#
+# Requires these protected GitLab CI/CD variables (Settings -> CI/CD ->
+# Variables):
+#   GITHUB_APP_ID              — numeric GitHub App ID
+#   GITHUB_APP_INSTALLATION_ID — installation ID for the freematters org
+#                                (the App must be granted access to the
+#                                freematters/mcp2cli repository)
+#   GITHUB_APP_PRIVATE_KEY     — full PEM content (Type=File or Variable)
+# Don't print these in echo / printenv.
+
+sync-to-github:
+  image: metabit-registry-registry-vpc.cn-zhangjiakou.cr.aliyuncs.com/metabit-public/py-cpp-ci-22:latest
+  stage: mirror
+  retry:
+    max: 2
+    when:
+      - script_failure
+      - runner_system_failure
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "freeman-patches")'
+  before_script:
+    - pip install --quiet 'pyjwt[crypto]>=2.8,<3' 'tomli>=2'
+  script:
+    - python scripts/sync_to_github.py
+  variables:
+    GIT_DEPTH: "0"
+    # Route GitHub traffic through the corp proxy; direct cross-border egress
+    # from the runner to github.com is unreliable (GnuTLS -110 / 443 timeouts).
+    # NO_PROXY keeps the internal clone / pip traffic off the proxy.
+    HTTPS_PROXY: "http://proxy0.corp.metabit-trading.com:7890/"
+    HTTP_PROXY: "http://proxy0.corp.metabit-trading.com:7890/"
+    NO_PROXY: "localhost,127.0.0.1,metabit-trading.com,metabit.dev,aliyuncs.com"
