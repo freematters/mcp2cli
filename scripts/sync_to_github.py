@@ -12,10 +12,14 @@ Sync model
   the GitHub side stay a real fork and keep pulling upstream further. Refs are
   only ever fast-forwarded/updated, never deleted (we don't push `--mirror`),
   so branches that only exist on GitHub are left untouched.
-- Auth: GitHub App. We sign a short-lived JWT with the App's private key,
-  exchange it for an installation access token, and use that as
-  `x-access-token:<token>` for the HTTPS push.
-  Env vars: `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
+- Auth: either a plain token or a GitHub App.
+  * `GITHUB_SYNC_TOKEN` — a token with push rights on the mirror repo (e.g. a
+    fine-grained PAT scoped to `freematters/mcp2cli` with Contents: write).
+  * otherwise, a GitHub App: sign a short-lived JWT with the App's private key
+    and exchange it for an installation access token.
+  Either way the resulting token is used as `x-access-token:<token>` for the
+  HTTPS push.
+  App env vars: `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`,
   `GITHUB_APP_PRIVATE_KEY` (PEM content, a file path, or `\\n`-escaped PEM).
 
 Runs in CI on every push to a mirrored branch (see `.gitlab/ci/github-sync.yml`).
@@ -129,6 +133,34 @@ def read_private_key() -> str:
     raise SystemExit("GITHUB_APP_PRIVATE_KEY is neither a PEM nor a valid file path.")
 
 
+def resolve_token() -> str:
+    """Return the token to push with.
+
+    `GITHUB_SYNC_TOKEN` (a plain token — e.g. a fine-grained PAT) wins when set;
+    otherwise we mint a GitHub App installation token from the App trio. A
+    plain token is the fallback for repos whose org we don't administer, where
+    we can't add the App to the mirror repository ourselves.
+    """
+    plain = os.environ.get("GITHUB_SYNC_TOKEN", "").strip()
+    if plain:
+        print("auth: GITHUB_SYNC_TOKEN", flush=True)
+        return plain
+    app_vars = ("GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY")
+    missing = [name for name in app_vars if not os.environ.get(name)]
+    if missing:
+        raise SystemExit(
+            "No push credentials: set GITHUB_SYNC_TOKEN, or set all of "
+            + ", ".join(app_vars)
+            + f" (missing: {', '.join(missing)})."
+        )
+    print("auth: GitHub App installation token", flush=True)
+    return mint_installation_token(
+        os.environ["GITHUB_APP_ID"],
+        os.environ["GITHUB_APP_INSTALLATION_ID"],
+        read_private_key(),
+    )
+
+
 def source_url() -> str:
     """Repository to mirror from. In CI this is `CI_REPOSITORY_URL` (job-token
     HTTPS, present without any extra config); locally it's the `origin` remote."""
@@ -164,15 +196,7 @@ def main() -> int:
         print("dry run: nothing pushed.", flush=True)
         return 0
 
-    try:
-        app_id = os.environ["GITHUB_APP_ID"]
-        installation_id = os.environ["GITHUB_APP_INSTALLATION_ID"]
-        pem = read_private_key()
-    except KeyError as e:
-        print(f"Missing required env var: {e.args[0]}", file=sys.stderr)
-        return 1
-
-    token = mint_installation_token(app_id, installation_id, pem)
+    token = resolve_token()
     push_url = github_url.replace("https://", f"https://x-access-token:{token}@", 1)
 
     with tempfile.TemporaryDirectory(prefix="ghsync-") as td:

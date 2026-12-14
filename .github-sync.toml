@@ -8,8 +8,10 @@
 # upstream commit graph, can keep pulling upstream). No whitelist / redaction
 # is applied — the repository contains no company-confidential content.
 #
-# Credentials come from the environment (a GitHub App installation token);
-# never commit a token here. See scripts/sync_to_github.py.
+# Credentials come from the environment — either GITHUB_SYNC_TOKEN (a plain
+# token, e.g. a fine-grained PAT scoped to freematters/mcp2cli), or the GitHub
+# App trio (GITHUB_APP_ID / _INSTALLATION_ID / _PRIVATE_KEY). Never commit a
+# token here. See scripts/sync_to_github.py.
 
 [target]
 github_url = "https://github.com/freematters/mcp2cli.git"
